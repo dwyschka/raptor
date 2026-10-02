@@ -55,13 +55,14 @@ daemon_section() {
 		rwc) echo "webcam" ;;
 		rsp) echo "push" ;;
 		rsr) echo "srt" ;;
+		rpd) echo "petkit" ;;
 		*) echo "$1" ;;
 	esac
 }
 
 daemon_default_enabled() {
 	case $1 in
-		rmr | rmd | rwc | rsp | rsr | rsd-555) echo "false" ;;
+		rmr | rmd | rwc | rsp | rsr | rsd-555 | rpd) echo "false" ;;
 		*) echo "true" ;;
 	esac
 }
@@ -83,9 +84,19 @@ start() {
 	echo "Starting Raptor Streaming System..."
 	mkdir -p "$RUNDIR"
 
-	# RVD must start first -- it creates SHM rings
-	start-stop-daemon -S -b -x /usr/bin/rvd -- -c "$CONF"
-	printf "  %-4s started\n" "rvd"
+	# One producer creates the SHM rings and must start first. Normally
+	# that is RVD, which owns the ISP and encoder. On a camera whose stock
+	# firmware owns the hardware, RPD takes that role instead: it reads
+	# the vendor's own shared-memory ring, so RVD and RAD have no
+	# hardware to drive and must stay down.
+	if config_bool petkit enabled false; then
+		PRODUCER=rpd
+	else
+		PRODUCER=rvd
+	fi
+
+	start-stop-daemon -S -b -x /usr/bin/$PRODUCER -- -c "$CONF"
+	printf "  %-4s started\n" "$PRODUCER"
 
 	# Wait for main ring (up to 5 seconds)
 	i=0
@@ -95,14 +106,18 @@ start() {
 	done
 
 	if [ ! -e ${SHMDIR}/rss_ring_main ]; then
-		printf "  rvd  FAILED (no ring after 5s)\n"
+		printf "  %-4s FAILED (no ring after 5s)\n" "$PRODUCER"
 		exit 1
 	fi
 
-	# Audio: preload libimp-nodbg if available to avoid competing IMP debug thread
-	RAD_ENV=""
-	[ -f /usr/lib/libimp-nodbg.so ] && RAD_ENV="LD_PRELOAD=/usr/lib/libimp-nodbg.so"
-	start_daemon rad $RAD_ENV
+	# RPD forwards the vendor's already-encoded audio into the audio ring
+	# itself; RAD would fight it for the capture hardware it does not own.
+	if [ "$PRODUCER" = rvd ]; then
+		# Audio: preload libimp-nodbg if available to avoid competing IMP debug thread
+		RAD_ENV=""
+		[ -f /usr/lib/libimp-nodbg.so ] && RAD_ENV="LD_PRELOAD=/usr/lib/libimp-nodbg.so"
+		start_daemon rad $RAD_ENV
+	fi
 
 	# Core daemons
 	start_daemon rod
@@ -139,7 +154,7 @@ stop() {
 	echo "Stopping Raptor Streaming System..."
 
 	# Stop consumers first, then producer (RVD) last
-	for d in rsr rsp rwd rmd rmr ric rhd rsd rod rad rvd; do
+	for d in rsr rsp rwd rmd rmr ric rhd rsd rod rad rvd rpd; do
 		stop_daemon $d
 	done
 

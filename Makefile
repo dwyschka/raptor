@@ -213,7 +213,7 @@ LIVE555_LIBS ?= $(LIVE555_SYSROOT)/usr/lib/libliveMedia.a \
                 $(LIVE555_SYSROOT)/usr/lib/libUsageEnvironment.a
 
 # Targets
-DAEMONS := rvd rsd rad rhd rod ric rmr rmd rwd rwc rfs rsp rsr rsd-555
+DAEMONS := rvd rsd rad rhd rod ric rmr rmd rwd rwc rfs rpd rsp rsr rsd-555
 TOOLS   := raptorctl ringdump rac rlatency rverify
 
 .PHONY: all clean libs $(DAEMONS) $(TOOLS) install
@@ -359,6 +359,14 @@ rfs: $(LIB_IPC_FILE) $(LIB_COMMON_FILE) $(RSS_BUILD_OBJ)
 		LIBS="$(LIB_COMMON) $(LIB_IPC) $(RSS_BUILD_LIBS)" \
 		LDFLAGS="$(LDFLAGS) $(LDFLAGS_AAC_ENC) $(LDFLAGS_OPUS) $(LDFLAGS_MP3) $(LDFLAGS_AAC_DEC)" \
 		RAD_DIR="$(CURDIR)/rad" LIBMOV_DIR="$(LIBMOV_DIR)" Q="$(Q)"
+
+# AAC is talkback only: without it rpd still forwards video and the
+# camera's microphone, and rpd_speaker.c compiles to stubs.
+rpd: $(LIB_IPC_FILE) $(LIB_COMMON_FILE) $(RSS_BUILD_OBJ)
+	@echo "  BUILD   rpd"
+	$(Q)$(MAKE) -C rpd CC="$(CC)" CFLAGS="$(CFLAGS)" \
+		LIBS="$(LIB_COMMON) $(LIB_IPC) $(RSS_BUILD_LIBS)" \
+		LDFLAGS="$(LDFLAGS) $(LDFLAGS_AAC_ENC) $(if $(filter 1,$(AAC)),-lm,)" Q="$(Q)"
 
 RSP_CFLAGS := -DRSS_HAS_TLS
 RSP_LDFLAGS :=

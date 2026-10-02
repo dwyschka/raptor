@@ -18,6 +18,7 @@
 #   --no-srt       Disable SRT (no RSR daemon)
 #   --no-rsd-555   Disable rsd-555 (live555 RTSP server; skips live555 build)
 #   --no-rfs       Disable RFS (file source daemon; skips media-server clone)
+#   --rpd          Build RPD (vendor-ring source daemon; off by default)
 #   --static-vendor-libs  Statically link vendor libs (libimp, libalog; requires --static)
 #   --static-stdcxx       Statically link libstdc++ (no libstdc++.so needed on device)
 #   --ivs          Enable IVS detection (persondet + JZDL)
@@ -130,6 +131,7 @@ OPT_AUDIO_EFFECTS=1
 OPT_SRT=1
 OPT_RSD555=1
 OPT_RFS=1
+OPT_RPD=
 OPT_CLEAN=0
 OPT_CLEAN_ALL=0
 OPT_DEPS_ONLY=0
@@ -156,6 +158,7 @@ usage() {
     echo "  --no-srt       Disable SRT (no RSR daemon)"
     echo "  --no-rsd-555   Disable rsd-555 (live555 RTSP server; skips live555 build)"
     echo "  --no-rfs       Disable RFS (file source daemon; skips media-server clone)"
+    echo "  --rpd          Build RPD (vendor-ring source daemon; off by default)"
     echo "  --static       Statically link optional deps (fewer .so files needed)"
     echo "  --static-vendor-libs  Also statically link vendor libs (libimp, libalog; requires --static)"
     echo "  --static-stdcxx       Statically link libstdc++ (no libstdc++.so needed on device)"
@@ -182,6 +185,7 @@ for arg in "$@"; do
         --no-srt)    OPT_SRT= ;;
         --no-rsd-555) OPT_RSD555= ;;
         --no-rfs)    OPT_RFS= ;;
+        --rpd)       OPT_RPD=1 ;;
         --static)    OPT_STATIC=1 ;;
         --static-vendor-libs) OPT_STATIC_VENDOR=1 ;;
         --static-stdcxx) OPT_STATIC_STDCXX=1 ;;
@@ -1002,6 +1006,8 @@ else
     TARGETS="rvd rsd rad rhd rod ric rmr rmd rwc raptorctl ringdump rac rverify"
 fi
 [ "$OPT_RFS" = 1 ] && TARGETS="$TARGETS rfs"
+# RPD needs neither the HAL nor the vendor SDK, so it builds on any platform.
+[ "$OPT_RPD" = 1 ] && TARGETS="$TARGETS rpd"
 [ "$OPT_TLS" = 1 ] && TARGETS="$TARGETS rwd rsp"
 [ "$OPT_SRT" = 1 ] && TARGETS="$TARGETS rsr"
 [ "$OPT_RSD555" = 1 ] && TARGETS="$TARGETS rsd-555"
@@ -1065,7 +1071,7 @@ make -j"$JOBS" \
 
 # Collect binaries
 mkdir -p "$SCRIPT_DIR/build"
-for d in rvd rsd rad rhd rod ric rmr rmd rfs rwc rwd rsp rsr rsd-555 raptorctl ringdump rac rverify; do
+for d in rvd rsd rad rhd rod ric rmr rmd rfs rpd rwc rwd rsp rsr rsd-555 raptorctl ringdump rac rverify; do
     [ -f "$SCRIPT_DIR/$d/$d" ] && cp -f "$SCRIPT_DIR/$d/$d" "$SCRIPT_DIR/build/"
 done
 

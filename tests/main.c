@@ -30,6 +30,10 @@ extern SUITE(resync_suite);
 extern SUITE(backchannel_suite);
 extern SUITE(config_suite);
 extern SUITE(rhd_slots_suite);
+extern SUITE(rpd_layout_suite);
+extern SUITE(rpd_parse_suite);
+extern SUITE(rpd_ring_suite);
+extern SUITE(rpd_write_suite);
 
 GREATEST_MAIN_DEFS();
 
@@ -66,5 +70,9 @@ int main(int argc, char **argv)
 	RUN_SUITE(backchannel_suite);
 	RUN_SUITE(config_suite);
 	RUN_SUITE(rhd_slots_suite);
+	RUN_SUITE(rpd_layout_suite);
+	RUN_SUITE(rpd_parse_suite);
+	RUN_SUITE(rpd_ring_suite);
+	RUN_SUITE(rpd_write_suite);
 	GREATEST_MAIN_END();
 }

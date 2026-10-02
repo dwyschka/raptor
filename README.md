@@ -51,10 +51,13 @@ skips it.
 
 ## Architecture
 
-Each daemon runs as a separate process. Producers (RVD, RAD, or RFS) publish
-encoded frames to SHM rings; all other daemons are pure consumers or support
-services. On camera platforms, RVD owns the ISP/encoder hardware. On platforms
-without ISP (A1, x86 testing), RFS replaces RVD+RAD by reading from files.
+Each daemon runs as a separate process. Producers (RVD, RAD, RFS, or RPD)
+publish encoded frames to SHM rings; all other daemons are pure consumers or
+support services. On camera platforms, RVD owns the ISP/encoder hardware. On
+platforms without ISP (A1, x86 testing), RFS replaces RVD+RAD by reading from
+files. Where a closed vendor firmware already owns the ISP and encoder and
+publishes into its own shared-memory ring, RPD replaces RVD+RAD by reading
+that ring.
 
 Raptor is fully *modular* -- **install and run only the daemons your application requires**.
 A headless recorder might run just RVD and RMR. A cloud-connected doorbell
@@ -64,24 +67,29 @@ MP4 files. Each daemon starts independently and discovers available ring
 buffers at runtime, gracefully skipping any that don't exist.
 
 ```
- sensor                              .mp4 / .h264 file
-   |                                        |
-  [RVD] --shm rings--+              [RFS] --shm rings--+
-   |  \               |                |               |
-   |   \              +--> [RSD] RTSP/RTSPS server (via compy)
-   |   \              +--> [RSD-555] RTSP server (via live555)
-   |    \             +--> [RHD] HTTP snapshots / MJPEG / audio
-   |     \            +--> [RMR] fragmented MP4 recording + timelapse
-   |      \           +--> [RWD] WebRTC/WHIP server (DTLS-SRTP)
-   |       \          +--> [RWC] USB webcam (UVC + UAC1)
-   |       \          +--> [RSP] RTMP/RTMPS + RTP/UDP push
-   |       \          +--> [RSR] SRT listener (MPEG-TS)
-   |        `--osd shm <-- [ROD] OSD text / logo renderer
-   |        `--ivs ------> [RMD] motion detection → triggers RMR
+ sensor          .mp4 / .h264 file   vendor firmware's own ring
+   |                     |                       |
+  [RVD]                [RFS]                   [RPD]
+   |  \                   \                     /
+   |   \                    +--- shm rings ----+
+   |    \                            |
+   |     \                           +--> [RSD] RTSP/RTSPS server (via compy)
+   |      \                          +--> [RSD-555] RTSP server (via live555)
+   |       \                         +--> [RHD] HTTP snapshots / MJPEG / audio
+   |        \                        +--> [RMR] fragmented MP4 recording + timelapse
+   |         \                       +--> [RWD] WebRTC/WHIP server (DTLS-SRTP)
+   |          \                      +--> [RWC] USB webcam (UVC + UAC1)
+   |           \                     +--> [RSP] RTMP/RTMPS + RTP/UDP push
+   |            \                    +--> [RSR] SRT listener (MPEG-TS)
+   |             `--osd shm <-- [ROD] OSD text / logo renderer
+   |             `--ivs ------> [RMD] motion detection -> triggers RMR
    |
   [RAD] --audio ring--+--> (all consumers above)
    |
   [RIC] ---- ctrl sock --> [RVD] (exposure queries, ISP mode switch)
+
+ Exactly one producer runs: RVD (real sensor), RFS (files) or RPD (vendor
+ ring). RVD and RPD also fill the audio ring -- RAD only pairs with RVD.
 ```
 
 ### Daemons
@@ -100,6 +108,7 @@ buffers at runtime, gracefully skipping any that don't exist.
 | RWD  | `rwd`  | WebRTC Daemon. Live H.264 + Opus to browsers and go2rtc via WHIP with sub-second latency: ICE-lite, DTLS-SRTP, two-way audio (browser mic to camera speaker). Embedded player at `/webrtc`; optional WebTorrent sharing for external viewing without port forwarding. |
 | RWC  | `rwc`  | USB Webcam Daemon. Presents the camera as a standard UVC + UAC1 USB webcam (MJPEG or H.264 at 1080p/720p/360p, 16kHz mono mic) through the kernel gadget. Bulk video endpoint, so it works through USB hubs. |
 | RFS  | `rfs`  | File Source Daemon. Plays MP4/MOV or raw Annex B H.264/H.265 files into the rings at real-time rate, replacing RVD+RAD where there is no ISP (A1, x86 testing). Zero-copy MP4 demux, B-frame reorder, audio passthrough or transcode. Pause/resume/seek via control socket. |
+| RPD  | `rpd`  | Vendor Ring Daemon. Replaces RVD+RAD on a camera whose stock firmware owns the ISP and encoder and publishes H.264 + AAC into its own POSIX shared-memory ring (Petkit Ingenic-T7, D4H and the AXERA siblings). Registers as a reader on that ring, copies the already-encoded frames out, and republishes them into raptor's `main`/`sub`/`audio` rings, so every consumer above works unchanged. Links neither the HAL nor the vendor SDK. Per-firmware frame-descriptor profiles (`t7`, `arm`, `w7h`) with per-field overrides in config; SPS-derived geometry, measured frame rate, ADTS-to-raw AAC unwrapping, and consumer keyframe requests forwarded to the vendor encoder. Two-way audio where the device has a loudspeaker: raptor's `speaker` ring encoded to ADTS AAC-LC and written back into the vendor ring (`AAC=1`). |
 | RSP  | `rsp`  | Stream Push Daemon. Pushes video + audio to RTMP/RTMPS endpoints (YouTube Live, Twitch, custom) with its own RTMP client; H.264 via standard FLV, H.265 via Enhanced RTMP FourCC. Ring audio is transcoded to AAC-LC as needed, native AAC passes through. Auto-reconnect with backoff. `udp://host:port` instead sends video as raw RTP datagrams with no session, for relays and custom receivers; never queues, drops instead, so the receiver always holds the freshest frame. |
 | RSR  | `rsr`  | SRT Listener Daemon. Live video + audio as MPEG-TS over SRT: multi-client, stream selection via STREAMID, AES encryption. Audio must be AAC or Opus (G.711/L16 do not exist in MPEG-TS). Works with ffplay, VLC, OBS, go2rtc, and SRT-capable NVRs. |
 
@@ -214,6 +223,54 @@ first (it creates the rings), then the rest; each daemon checks its own
 `enabled` config flag and exits cleanly if disabled.
 
 ## Configuration
+
+### Vendor-ring cameras (RPD)
+
+Some cameras run a closed vendor firmware that already owns the ISP and the
+encoder and publishes encoded H.264 + AAC into its own POSIX shared-memory
+ring. Raptor cannot take the hardware from it, and does not need to: RPD
+reads that ring and republishes into raptor's, so the whole consumer side
+works unchanged.
+
+```ini
+[petkit]
+enabled = true
+layout = t7          # t7 (Ingenic T7), arm (AXERA D4SH/D4SH2, D4H), w7h
+plane = main         # which vendor encoder plane to read: main or sub
+audio = true         # forward the vendor's AAC microphone plane
+talkback = auto      # two-way audio where the device has a loudspeaker
+
+[rtsp]
+enabled = true
+backchannel = true   # ONVIF Profile T backchannel feeds RPD's talkback
+```
+
+RVD and RAD stay down -- `S31raptor` starts RPD as the producer instead when
+`[petkit] enabled` is set. Run as the same user as the vendor media daemon
+(normally root): the shared-memory object and the control message queue are
+not world-accessible.
+
+The frame descriptor in that ring is reverse-engineered and differs per
+firmware generation, which is what `layout` selects. For a firmware matching
+none of the built-in profiles, every offset is overridable in config
+(`layout_hdr_size`, `layout_flags_off`, ...) so a new device needs no new
+build. [`rpd/README.md`](rpd/README.md) documents the ring contract, where
+each constant came from, and the two constraints that are not negotiable:
+the reader must never take the ring's process-shared mutex in its hot path,
+and it must stay one frame behind the live edge.
+
+Two-way audio works where the device has a loudspeaker. RPD reads raptor's
+`speaker` ring -- filled by RSD's ONVIF backchannel, RWD's WebRTC mic or
+`rac play` -- encodes it to ADTS AAC-LC and writes it into the vendor ring
+for the firmware's own audio-out thread, so RAD is not needed for that
+either. It needs an `AAC=1` build and defaults to whether the chosen layout's
+device has a speaker at all (the T7 has a microphone and nothing to play
+through).
+
+What RPD cannot do is anything the vendor encoder does not already offer. It
+forwards keyframe requests to the firmware but cannot set bitrate, GOP, ISP
+parameters or OSD, and `raptorctl` has no encoder controls on such a camera:
+the vendor owns them. ROD and RMD are equally inert -- both need RVD.
 
 ### Standalone V4L2 video
 
