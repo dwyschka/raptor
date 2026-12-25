@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/socket.h>
 
@@ -19,6 +20,8 @@
 
 #include <mbedtls/error.h>
 #include <mbedtls/md.h>
+#include <mbedtls/ecp.h>
+#include <mbedtls/platform_util.h>
 
 #ifndef MBEDTLS_SSL_DTLS_SRTP
 #error "RWD requires mbedTLS compiled with MBEDTLS_SSL_DTLS_SRTP support"
@@ -205,6 +208,97 @@ void rwd_dtls_free(rwd_dtls_ctx_t *ctx)
 	mbedtls_pk_free(&ctx->key);
 	mbedtls_x509_crt_free(&ctx->cert);
 	mbedtls_ssl_config_free(&ctx->conf);
+}
+
+/* ── Self-signed certificate for cameras without openssl ── */
+
+/* O_EXCL: never replaces a key or certificate that is already there. */
+static int write_new_file(const char *path, const unsigned char *data, size_t len, mode_t mode)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
+	if (fd < 0) {
+		fprintf(stderr, "rwd: %s: %s\n", path, strerror(errno));
+		return -1;
+	}
+	ssize_t n = write(fd, data, len);
+	int bad = n != (ssize_t)len || fsync(fd) != 0;
+	if (close(fd) != 0)
+		bad = 1;
+	if (bad) {
+		fprintf(stderr, "rwd: writing %s failed\n", path);
+		unlink(path);
+		return -1;
+	}
+	return 0;
+}
+
+int rwd_dtls_generate_cert(const char *cert_path, const char *key_path)
+{
+	mbedtls_entropy_context entropy;
+	mbedtls_ctr_drbg_context drbg;
+	mbedtls_pk_context key;
+	mbedtls_x509write_cert crt;
+	unsigned char serial[16];
+	unsigned char key_pem[512];
+	unsigned char cert_pem[1024];
+	int ret;
+
+	mbedtls_entropy_init(&entropy);
+	mbedtls_ctr_drbg_init(&drbg);
+	mbedtls_pk_init(&key);
+	mbedtls_x509write_crt_init(&crt);
+
+	ret = mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
+				    (const unsigned char *)"rwd-cert", 8);
+	if (ret == 0)
+		ret = mbedtls_pk_setup(&key, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY));
+	if (ret == 0)
+		ret = mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(key),
+					  mbedtls_ctr_drbg_random, &drbg);
+	if (ret == 0)
+		ret = mbedtls_ctr_drbg_random(&drbg, serial, sizeof(serial));
+	if (ret != 0)
+		goto out;
+	/* A serial is a positive integer without leading zeros */
+	serial[0] = (serial[0] & 0x7f) | 0x40;
+
+	mbedtls_x509write_crt_set_version(&crt, MBEDTLS_X509_CRT_VERSION_3);
+	mbedtls_x509write_crt_set_md_alg(&crt, MBEDTLS_MD_SHA256);
+	mbedtls_x509write_crt_set_subject_key(&crt, &key);
+	mbedtls_x509write_crt_set_issuer_key(&crt, &key);
+	ret = mbedtls_x509write_crt_set_subject_name(&crt, "CN=raptor");
+	if (ret == 0)
+		ret = mbedtls_x509write_crt_set_issuer_name(&crt, "CN=raptor");
+	if (ret == 0)
+		ret = mbedtls_x509write_crt_set_serial_raw(&crt, serial, sizeof(serial));
+	/* Fixed dates: a camera's clock may still be at 1970 */
+	if (ret == 0)
+		ret = mbedtls_x509write_crt_set_validity(&crt, "20200101000000", "20491231235959");
+	if (ret == 0)
+		ret = mbedtls_pk_write_key_pem(&key, key_pem, sizeof(key_pem));
+	if (ret == 0)
+		ret = mbedtls_x509write_crt_pem(&crt, cert_pem, sizeof(cert_pem),
+						mbedtls_ctr_drbg_random, &drbg);
+	if (ret != 0)
+		goto out;
+
+	ret = -1;
+	if (write_new_file(key_path, key_pem, strlen((char *)key_pem), 0600) == 0) {
+		if (write_new_file(cert_path, cert_pem, strlen((char *)cert_pem), 0644) == 0)
+			ret = 0;
+		else
+			unlink(key_path);
+	}
+
+out:
+	if (ret != 0)
+		fprintf(stderr, "rwd: no certificate generated (-0x%04x)\n", (unsigned)-ret);
+	mbedtls_platform_zeroize(key_pem, sizeof(key_pem));
+	mbedtls_x509write_crt_free(&crt);
+	mbedtls_pk_free(&key);
+	mbedtls_ctr_drbg_free(&drbg);
+	mbedtls_entropy_free(&entropy);
+	return ret == 0 ? 0 : -1;
 }
 
 /* ── Key export callback — captures master secret + randoms ── */

@@ -295,6 +295,8 @@ static inline void rwd_request_idr(rwd_server_t *srv, int si)
 
 int rwd_dtls_init(rwd_dtls_ctx_t *ctx, const char *cert_path, const char *key_path);
 void rwd_dtls_free(rwd_dtls_ctx_t *ctx);
+/* Writes a new P-256 key and self-signed certificate; fails if either exists. */
+int rwd_dtls_generate_cert(const char *cert_path, const char *key_path);
 int rwd_dtls_client_init(rwd_client_t *c, rwd_dtls_ctx_t *ctx);
 void rwd_dtls_client_free(rwd_client_t *c);
 int rwd_dtls_handshake_step(rwd_client_t *c);

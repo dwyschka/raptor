@@ -750,6 +750,15 @@ static void rwd_run(rwd_server_t *srv)
 
 int main(int argc, char **argv)
 {
+	/* rwd gen-cert <cert> <key>: for cameras that have no openssl */
+	if (argc > 1 && strcmp(argv[1], "gen-cert") == 0) {
+		if (argc != 4) {
+			fprintf(stderr, "usage: %s gen-cert <cert.pem> <key.pem>\n", argv[0]);
+			return 1;
+		}
+		return rwd_dtls_generate_cert(argv[2], argv[3]) == 0 ? 0 : 1;
+	}
+
 	rss_daemon_ctx_t dctx;
 	int ret = rss_daemon_init(&dctx, "rwd", argc, argv,
 				  ""
