@@ -697,7 +697,7 @@ int rsd_server_init(rsd_server_t *srv)
 							   "s2_main", "s2_sub", "jpeg0",   "jpeg1"};
 
 	/* Try to open audio ring first (fast — no waiting) */
-	srv->ring_audio = rss_ring_open("audio");
+	srv->ring_audio = rsd_open_audio_ring();
 	if (srv->ring_audio) {
 		srv->has_audio = true;
 		rss_ring_check_version(srv->ring_audio, "audio");
@@ -1203,7 +1203,7 @@ void rsd_server_run(rsd_server_t *srv)
 		/* Lazy audio ring attach — retry every ~2s until found */
 		if (!srv->has_audio && ++audio_retry_count >= 4) {
 			audio_retry_count = 0;
-			srv->ring_audio = rss_ring_open("audio");
+			srv->ring_audio = rsd_open_audio_ring();
 			if (srv->ring_audio) {
 				const rss_ring_header_t *ahdr =
 					rss_ring_get_header(srv->ring_audio);

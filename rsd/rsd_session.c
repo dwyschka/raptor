@@ -1591,9 +1591,10 @@ bool rsd_handle_rtsp_data(rsd_client_t *client)
 				 * IDR is a small burst to every connected viewer;
 				 * idr_on_join=false trades join latency (up to one
 				 * GOP) for undisturbed existing clients. */
-				char resp[128];
-				rss_ctrl_cmd(RSS_RUN_DIR "/rvd.sock", "request-idr", resp,
-					     sizeof(resp), 1000);
+				/* The reader forwards it through the ring header, which
+				 * reaches whichever daemon produces the ring (rvd, rpd). */
+				atomic_store(&client->srv->video[client->stream_idx].join_idr,
+					     true);
 				RSS_DEBUG("client PLAY (IDR requested)");
 			}
 		}

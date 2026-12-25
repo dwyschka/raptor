@@ -39,6 +39,26 @@ static inline void rsd_maybe_request_idr(rss_ring_t *ring, rsd_idr_recovery_t *r
 }
 
 /*
+ * Open the audio ring once its producer has described it. rpd creates the
+ * ring empty and learns codec and rate from the first frame; read before
+ * that, the zeroed header says codec 0, which is PCMU, and AAC then goes out
+ * labelled as G.711 until the ring is reopened.
+ */
+rss_ring_t *rsd_open_audio_ring(void)
+{
+	rss_ring_t *ring = rss_ring_open("audio");
+	rss_stream_info_t info;
+
+	if (!ring)
+		return NULL;
+	if (rss_ring_get_stream_info(ring, &info) != 0 || info.fps_num == 0) {
+		rss_ring_close(ring);
+		return NULL;
+	}
+	return ring;
+}
+
+/*
  * Extract SPS/PPS from Annex B keyframe data and cache in ring context.
  * Called once when the first keyframe is seen (or when SPS/PPS change).
  */
@@ -424,6 +444,11 @@ void *rsd_video_reader_thread(void *arg)
 			rsd_idr_recovery_note(&idr_recovery, rss_timestamp_us());
 		}
 
+		/* Repeats once a second until a keyframe arrives, in case the
+		 * producer dropped the request. */
+		if (atomic_load(&rctx->join_idr))
+			rsd_maybe_request_idr(rctx->ring, &idr_recovery);
+
 		int ret = rss_ring_wait(rctx->ring, 100);
 		if (ret != 0) {
 			const rss_ring_header_t *h = rss_ring_get_header(rctx->ring);
@@ -638,8 +663,12 @@ void *rsd_video_reader_thread(void *arg)
 			last_rtp_ts = rtp_ts;
 			has_last_rtp_ts = true;
 
-			if (meta.is_key)
+			if (meta.is_key) {
 				rsd_idr_recovery_note(&idr_recovery, read_now_us);
+				/* Cleared before distribution: a client that sets it
+				 * later is either served by this frame or asks again. */
+				atomic_store(&rctx->join_idr, false);
+			}
 
 			if (meta.is_key && rctx->last_codec != 2 && rctx->last_codec != 3 &&
 			    atomic_load_explicit(&rctx->sps_len, memory_order_relaxed) == 0)
@@ -839,7 +868,7 @@ void *rsd_audio_reader_thread(void *arg)
 	while (rss_running(srv->running)) {
 		if (!srv->ring_audio) {
 			/* Ring lost — wait for RAD to recreate it */
-			srv->ring_audio = rss_ring_open("audio");
+			srv->ring_audio = rsd_open_audio_ring();
 			if (!srv->ring_audio) {
 				usleep(200000);
 				continue;

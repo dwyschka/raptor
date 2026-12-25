@@ -211,6 +211,10 @@ typedef struct {
 	int idx;
 	const char *ring_name; /* for reconnection after RVD restart */
 
+	/* A client joined and waits for a keyframe. Set by the session thread
+	 * on PLAY, cleared by the reader once it has read a keyframe. */
+	atomic_bool join_idr;
+
 	/* Cached stream info — written by reader thread on ring open,
 	 * read by session thread during DESCRIBE. Atomic to avoid
 	 * TSAN races between reader and session threads. */
@@ -351,6 +355,7 @@ void rsd_endpoints_load(rsd_server_t *srv, rss_config_t *cfg);
 /* rsd_ring_reader.c */
 void *rsd_video_reader_thread(void *arg);
 void *rsd_audio_reader_thread(void *arg);
+rss_ring_t *rsd_open_audio_ring(void);
 void *rsd_client_send_thread(void *arg);
 
 #endif /* RSD_H */
