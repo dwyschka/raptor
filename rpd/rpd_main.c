@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -50,6 +51,9 @@ typedef struct {
 	int talkback; /* -1 = whatever the firmware supports */
 	int talkback_bitrate;
 	char speaker_ring_name[32];
+
+	char log_file[128]; /* empty unless [log] target = file */
+	int log_max_kb;	    /* 0 = never emptied */
 } rpd_config_t;
 
 typedef struct {
@@ -240,6 +244,11 @@ static int load_config(rss_config_t *cfg, rpd_state_t *st)
 	c->max_frame_kb = rss_config_get_int(cfg, "petkit", "max_frame_kb", 512);
 	c->fps = rss_config_get_int(cfg, "petkit", "fps", 0);
 	c->stream_id = rss_config_get_int(cfg, "petkit", "stream_id", -1);
+
+	if (strcmp(rss_config_get_str(cfg, "log", "target", "syslog"), "file") == 0)
+		rss_strlcpy(c->log_file, rss_config_get_str(cfg, "log", "file", ""),
+			    sizeof(c->log_file));
+	c->log_max_kb = rss_config_get_int(cfg, "log", "max_kb", 512);
 
 	/*
 	 * Talkback defaults to whether the firmware has a loudspeaker at all
@@ -624,6 +633,27 @@ static void rings_destroy(rpd_state_t *st)
  * Main loop
  * ================================================================ */
 
+/*
+ * The log usually lives in /tmp, which is RAM on these cameras: left alone it
+ * grew to 14 MB in a month, and the kernel then OOM-killed the vendor's media
+ * daemon. Emptying it in place is safe for RSD too, which shares the file:
+ * every raptor daemon has it open for append.
+ */
+static void log_limit(const rpd_config_t *c)
+{
+	struct stat sb;
+
+	if (!c->log_file[0] || c->log_max_kb <= 0)
+		return;
+	if (stat(c->log_file, &sb) != 0 || !S_ISREG(sb.st_mode) ||
+	    sb.st_size <= (off_t)c->log_max_kb * 1024)
+		return;
+	if (truncate(c->log_file, 0) == 0)
+		RSS_INFO("log emptied, it had reached %d KiB", c->log_max_kb);
+	else
+		RSS_WARN("cannot empty %s: %s", c->log_file, strerror(errno));
+}
+
 static void pump(rpd_state_t *st)
 {
 	int64_t next_stat = now_ms() + RPD_STAT_SEC * 1000;
@@ -703,6 +733,7 @@ static void pump(rpd_state_t *st)
 			last_video = st->n_video;
 			last_audio = st->n_audio;
 			next_stat = now_ms() + RPD_STAT_SEC * 1000;
+			log_limit(&st->settings);
 		}
 
 		if (idle)
