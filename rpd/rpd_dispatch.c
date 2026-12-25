@@ -119,3 +119,48 @@ int rpd_speak_stop(void)
 {
 	return rpd_dispatch_send(RPD_DISPATCH_MEDIA, RPD_MSG_SPEAK_STOP, RPD_SRC_AGORA, NULL, 0);
 }
+
+/* ================================================================
+ * PTZ -- ctrl's pan motor, module 2 instead of media's module 1
+ * ================================================================ */
+
+/*
+ * Why there is an encode step at all, for twelve bytes of three int32s:
+ * the field ORDER is the whole risk. It was read off two independent
+ * binaries (ctrl's handler and agora's writer, see rpd.h) and nothing in
+ * a build or on a running device would notice if it were wrong -- ctrl
+ * would just see a ctrl_type where the direction belongs and move the
+ * camera somewhere nobody asked for. A pure function makes it a unit
+ * test instead of a field report.
+ *
+ * Explicit little-endian stores rather than memcpy of the struct: the
+ * vendor's layout is fixed, ours is whatever the compiler picks, and
+ * those agreeing today is not a reason to let the compiler decide.
+ */
+static void put_le32(uint8_t *p, int32_t v)
+{
+	uint32_t u = (uint32_t)v;
+
+	p[0] = (uint8_t)(u & 0xff);
+	p[1] = (uint8_t)((u >> 8) & 0xff);
+	p[2] = (uint8_t)((u >> 16) & 0xff);
+	p[3] = (uint8_t)((u >> 24) & 0xff);
+}
+
+void rpd_ptz_encode(uint8_t out[RPD_PTZ_WIRE_LEN], const rpd_ptz_cmd_t *cmd)
+{
+	put_le32(out + 0, cmd->ctrl_type);
+	put_le32(out + 4, cmd->dir);
+	put_le32(out + 8, cmd->user_id);
+}
+
+int rpd_ptz_send(uint16_t dst, uint16_t msg_id, uint16_t src, const rpd_ptz_cmd_t *cmd)
+{
+	uint8_t wire[RPD_PTZ_WIRE_LEN];
+
+	if (!cmd)
+		return -EINVAL;
+
+	rpd_ptz_encode(wire, cmd);
+	return rpd_dispatch_send(dst, msg_id, src, wire, sizeof(wire));
+}

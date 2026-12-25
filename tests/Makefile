@@ -15,7 +15,7 @@ SAN_FLAGS = $(RAPTOR_SAN_ADDRESS)
 endif
 
 CFLAGS = -Wall -Wextra -std=$(RAPTOR_STD) -D_GNU_SOURCE -g $(SAN_FLAGS) $(RAPTOR_SAN_EXTRA) \
-         -I../rmr -I../rcd -I../rtd -I../ric -I../rwd -I../rsp -I../rvd -I../rpd -I../../raptor-hal/include \
+         -I../rmr -I../rcd -I../rtd -I../ric -I../rwd -I../rsp -I../rvd -I../rpd -I../rptz -I../../raptor-hal/include \
          -I../../raptor-common/include -I../../raptor-common/third_party/monocypher \
          -I../../raptor-ipc/include -I.
 LDFLAGS = $(SAN_FLAGS) -lpthread -lrt -lm -Wl,--wrap=fdatasync,--wrap=fsync,--wrap=pwritev
@@ -30,7 +30,7 @@ TEST_SRCS = main.c test_rtp_info.c test_rsd_net.c test_rsd_conn.c test_rsd_tls_i
             test_osd_pos.c ../rvd/rvd_osd_pos.c \
             test_osd_pool.c ../rvd/rvd_osd_pool.c \
             test_rmd_track.c test_rmd_tracker.c test_rpd.c
-LIB_SRCS = ../ric/ric_json.c ../rmd/rmd_track.c ../rmd/rmd_tracker.c ../rmd/rmd_ptz.c ../rsd/rsd_sendq.c ../rsd/rsd_backchannel.c ../rwd/rwd_sendq.c ../rwd/rwd_pacer.c ../rad/rad_clock.c ../rad/rad_resync.c ../rmr/rmr_nal.c ../rmr/rmr_prebuf.c ../rmr/rmr_mux.c ../rmr/rmr_gps.c ../rmr/rmr_io.c ../rcd/rcd_ethcam.c ../rcd/rcd_tsmap.c ../rtd/rtd_nmea.c ../rtd/rtd_sim.c ../rmr/rmr_sign.c ../rmr/rmr_timelapse.c ../../raptor-common/src/rss_media_clock.c ../../raptor-common/src/rss_vui.c ../../raptor-common/src/rss_sign.c ../../raptor-common/src/rss_jpeg.c ../../raptor-common/src/rss_aac.c ../rmr/rmr_storage.c ../rmr/rmr_streams.c ../rpd/rpd_mbuffer.c ../rpd/rpd_sps.c \
+LIB_SRCS = ../ric/ric_json.c ../rmd/rmd_track.c ../rmd/rmd_tracker.c ../rmd/rmd_ptz.c ../rsd/rsd_sendq.c ../rsd/rsd_backchannel.c ../rwd/rwd_sendq.c ../rwd/rwd_pacer.c ../rad/rad_clock.c ../rad/rad_resync.c ../rmr/rmr_nal.c ../rmr/rmr_prebuf.c ../rmr/rmr_mux.c ../rmr/rmr_gps.c ../rmr/rmr_io.c ../rcd/rcd_ethcam.c ../rcd/rcd_tsmap.c ../rtd/rtd_nmea.c ../rtd/rtd_sim.c ../rmr/rmr_sign.c ../rmr/rmr_timelapse.c ../../raptor-common/src/rss_media_clock.c ../../raptor-common/src/rss_vui.c ../../raptor-common/src/rss_sign.c ../../raptor-common/src/rss_jpeg.c ../../raptor-common/src/rss_aac.c ../rmr/rmr_storage.c ../rmr/rmr_streams.c ../rpd/rpd_mbuffer.c ../rpd/rpd_sps.c ../rpd/rpd_dispatch.c ../rptz/rptz_cmd.c ../rptz/rptz_http.c \
            ../../raptor-common/src/rss_util.c ../../raptor-common/src/rss_log.c \
            ../../raptor-common/src/cJSON.c \
            ../../raptor-common/third_party/monocypher/monocypher.c \

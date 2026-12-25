@@ -224,7 +224,7 @@ LIVE555_LIBS ?= $(LIVE555_SYSROOT)/usr/lib/libliveMedia.a \
 
 # Targets
 DAEMONS := rvd rsd rad rhd rod ric rmr rmd rtd rcd rwd rwc rfs rpd rsp rsr rsd-555
-TOOLS   := raptorctl ringdump rac rlatency rverify
+TOOLS   := raptorctl ringdump rac rlatency rverify rptz
 
 .PHONY: all clean libs $(DAEMONS) $(TOOLS) install
 
@@ -442,6 +442,13 @@ rlatency:
 	@echo "  BUILD   rlatency"
 	$(Q)$(MAKE) -C rlatency CC="$(CC)" CFLAGS="$(CFLAGS)" \
 		LDFLAGS="$(LDFLAGS)" Q="$(Q)"
+
+# rptz links rpd_dispatch.c out of ../rpd (see rptz/Makefile) and needs
+# nothing from the HAL or the IPC rings -- it writes one POSIX message.
+rptz: $(LIB_COMMON_FILE)
+	@echo "  BUILD   rptz"
+	$(Q)$(MAKE) -C rptz CC="$(CC)" CFLAGS="$(CFLAGS)" \
+		LIBS="$(LIB_COMMON)" LDFLAGS="$(LDFLAGS)" Q="$(Q)"
 
 rverify: $(LIB_IPC_FILE) $(LIB_COMMON_FILE)
 	@echo "  BUILD   rverify"

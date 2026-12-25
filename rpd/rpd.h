@@ -234,6 +234,17 @@ void rpd_mbuf_readers(const rpd_mbuf_t *mb, char *buf, size_t buf_size);
  * Dispatch (vendor control messages over POSIX message queues)
  * ================================================================ */
 
+/*
+ * Module ids, read out of each daemon's own dispatch_init_name() call in
+ * the T6 firmware (951) rather than inferred from who sends what:
+ *
+ *   1 media   2 ctrl   4 cloud   5 watchdog   7 agora   8 ble
+ *   9 pktool  10 logUpload
+ *
+ * Only media is addressed from here. ctrl is module 2 and owns the T6's
+ * pan motor (msg 0x1004) -- see raptor_memory.md section 10; RPD does not
+ * speak to it.
+ */
 #define RPD_DISPATCH_MEDIA  1 /* module id of the vendor media daemon   */
 #define RPD_MSG_REQUEST_IDR 1 /* media's dispatch_handler_request_IDR   */
 
@@ -250,7 +261,74 @@ void rpd_mbuf_readers(const rpd_mbuf_t *mb, char *buf, size_t buf_size);
  */
 #define RPD_MSG_SPEAK_START 0x0a
 #define RPD_MSG_SPEAK_STOP  0x0b
-#define RPD_SRC_AGORA	    7
+#define RPD_SRC_AGORA	    7 /* agora_t6: dispatch_init_name(7, ...)   */
+
+/* ================================================================
+ * PTZ -- the pan motor, which lives in ctrl and not in media
+ * ================================================================ */
+
+/*
+ * The T6 (Purobot Ultra) is the first device in this family with a camera
+ * pan motor. It is NOT reachable the way everything else here is: media
+ * owns the encoder and the ring, but the motor belongs to ctrl, which is
+ * dispatch module 2.
+ *
+ * Pinned from both ends of the same message, which is what makes the
+ * field order trustworthy:
+ *
+ *   reader  ctrl_t6!dispatch_handler_pk_motor_ptz_ctrl @0x487e8c,
+ *           registered as dispatch_set_handler(0x1004, ...); it memcpys
+ *           exactly 12 bytes out of the payload
+ *   writer  agora_t6!__on_rtm_message @0x40ee34, which fills those 12
+ *           bytes from the RTM JSON command "ptz_ctrl" (payload.type ->
+ *           ctrl_type, payload.ptz_dir -> dir, the sender's RTM uid ->
+ *           user_id) and calls dispatch_send_msg(0x1004, 2, &p, 12)
+ *
+ * RPD itself never sends this -- the pan motor has nothing to do with
+ * publishing frames. It lives here because this file is the one place
+ * that knows libbase's dispatch wire format, and RPTZ builds against it.
+ *
+ * Deliberately fire-and-forget, like request_IDR: ctrl answers with msg
+ * 0x5004 to module 7, i.e. to agora, not to us. Reading that reply would
+ * mean draining agora's own queue, which would break the vendor app.
+ */
+#define RPD_DISPATCH_CTRL 2	 /* ctrl_t6: dispatch_init_name(2, ...)   */
+#define RPD_MSG_PTZ_CTRL  0x1004 /* ctrl's dispatch_handler_pk_motor_ptz */
+
+/*
+ * ctrl_type. The two step sizes are the vendor's own, read out of the
+ * handler: coarse moves the target by 500 steps, fine by 0x46 (70).
+ * ROTATE runs pk_motor_turn_rotaring_camera() instead of stepping.
+ */
+#define RPD_PTZ_FINE   0
+#define RPD_PTZ_COARSE 1
+#define RPD_PTZ_ROTATE 2
+
+/* dir. Which sign is physically left is NOT established -- see rptz.h. */
+#define RPD_PTZ_DIR_STOP 0
+#define RPD_PTZ_DIR_POS	 1
+#define RPD_PTZ_DIR_NEG	 (-1)
+
+/* The payload ctrl copies out, 12 bytes, little endian on every device
+ * this family ships. */
+typedef struct {
+	int32_t ctrl_type;
+	int32_t dir;
+	int32_t user_id; /* ctrl's lock holder; 0 claims a free lock */
+} rpd_ptz_cmd_t;
+
+#define RPD_PTZ_WIRE_LEN 12
+
+/*
+ * Serialise a command into the bytes ctrl expects. Split out from the
+ * send so the field order is testable without a message queue -- it is
+ * the one thing here that cannot be checked by looking at the device.
+ */
+void rpd_ptz_encode(uint8_t out[RPD_PTZ_WIRE_LEN], const rpd_ptz_cmd_t *cmd);
+
+/* Send one PTZ command. Best-effort, like every dispatch here.
+ * Returns 0 or -errno. */
+int rpd_ptz_send(uint16_t dst, uint16_t msg_id, uint16_t src, const rpd_ptz_cmd_t *cmd);
 
 /* Send one control message to /msg_dispatch_<dst>. Best-effort: a
  * missing or full queue is reported, never fatal. Returns 0 or -errno. */

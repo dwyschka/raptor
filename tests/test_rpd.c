@@ -24,10 +24,54 @@
 
 #include "greatest.h"
 #include "rpd.h"
+#include "rptz.h"
 
 /* ================================================================
  * Descriptor profiles
  * ================================================================ */
+
+/*
+ * The T6 (Purobot Ultra) descriptor. There is deliberately no built-in
+ * "t6" profile -- the per-field parameters are the configuration surface
+ * now and profile names are the deprecated shorthand -- so this table is
+ * the only place the T6 numbers are pinned in code, and it is a literal
+ * transcription of [petkit] in install_scripts/localkit/t6/raptor.conf.
+ *
+ * Read side from tserver_t6 (mbuffer_read_frame @0x411ec8 copies 0x31
+ * bytes and filters the u16 at +0x1a; avget_get_sample @0x403060 reads
+ * index@8, pts@0x10, type@0x18 and derives SPS/PPS from +0x2b/+0x2d).
+ * Write side from agora_t6's __on_audio_data @0x407380 (wall_sec@0x0c,
+ * the packed word at 0x18 = type 0 / codec 4 / flags 0x0002,
+ * samples@0x27 = 0x400, khz@0x29 = 0x10) and confirmed independently by
+ * media_t6's own microphone writer @0x423290, which puts 16/16000 in the
+ * same two u16s.
+ *
+ * capture_us is absent on purpose: +0x18 is the frame-type byte here.
+ */
+static const struct {
+	const char *key;
+	int val;
+} t6_fields[] = {
+	{"hdr_size", 0x31},	{"num_off", 0x00},  {"size_off", 0x04},
+	{"index_off", 0x08},	{"pts_off", 0x10},  {"type_off", 0x18},
+	{"flags_off", 0x1a},	{"sps_off", 0x2b},  {"pps_off", 0x2d},
+	{"wall_sec_off", 0x0c}, {"codec_off", 0x19}, {"samples_off", 0x27},
+	{"khz_off", 0x29},
+};
+
+/* Build it the way rpd_main.c's load_layout() does: blank base, then one
+ * override per configured key. Returns rpd_layout_validate()'s verdict. */
+static int t6_layout(rpd_layout_t *out)
+{
+	*out = *rpd_layout_blank();
+	for (size_t i = 0; i < sizeof(t6_fields) / sizeof(t6_fields[0]); i++) {
+		if (rpd_layout_override(out, t6_fields[i].key, t6_fields[i].val) != 0)
+			return -1;
+	}
+	out->name = "t6";
+	out->speaker = true; /* media_t6 runs an "auido-out" reader on bit 1 */
+	return rpd_layout_validate(out);
+}
 
 TEST rpd_layout_offsets_match_re(void)
 {
@@ -253,12 +297,77 @@ TEST rpd_layout_overrides(void)
 	PASS();
 }
 
+/*
+ * T6 Purobot Ultra -- the second Ingenic MIPS device, and the second time
+ * the SoC family does not predict the descriptor. It matches the T7
+ * through type/flags and then diverges: four bytes shorter, whole tail
+ * four bytes earlier, and -- unlike the T7 -- it has a loudspeaker, so
+ * the write-side fields exist and matter.
+ */
+TEST rpd_layout_t6_from_parameters(void)
+{
+	rpd_layout_t t6, bad;
+	const rpd_layout_t *t7 = rpd_layout_find("t7");
+
+	ASSERT_EQ(0, t6_layout(&t6));
+
+	/* Read side, from tserver_t6. */
+	ASSERT_EQ(0x31, t6.hdr_size);
+	ASSERT_EQ(0x00, t6.off_num);
+	ASSERT_EQ(0x04, t6.off_size);
+	ASSERT_EQ(0x08, t6.off_index);
+	ASSERT_EQ(0x10, t6.off_pts);
+	ASSERT_EQ(0x18, t6.off_type);
+	ASSERT_EQ(0x1a, t6.off_flags);
+	ASSERT_EQ(0x2b, t6.off_sps);
+	ASSERT_EQ(0x2d, t6.off_pps);
+
+	/* Write side, from agora_t6 and media_t6. */
+	ASSERT(t6.speaker);
+	ASSERT_EQ(0x0c, t6.off_wall_sec);
+	ASSERT_EQ(0x19, t6.off_codec);
+	ASSERT_EQ(0x27, t6.off_samples);
+	ASSERT_EQ(0x29, t6.off_khz);
+
+	/* No 64-bit capture timestamp -- that byte is the frame type. */
+	ASSERT_EQ(-1, t6.off_capture_us);
+
+	/*
+	 * The trap this test exists for: a T7 config on a T6 passes
+	 * validation and produces video, because num/size/type/flags are
+	 * identical. Only SPS/PPS and the talkback hints land four bytes
+	 * too late, and nothing logs an error.
+	 */
+	ASSERT_EQ(t7->off_type, t6.off_type);
+	ASSERT_EQ(t7->off_flags, t6.off_flags);
+	ASSERT_EQ(t7->hdr_size - 4, t6.hdr_size);
+	ASSERT_EQ(t7->off_sps - 4, t6.off_sps);
+	ASSERT_EQ(t7->off_pps - 4, t6.off_pps);
+
+	/* And there is no shorthand name for it, by design: "t6" must not
+	 * silently resolve to some other family's descriptor. */
+	ASSERT_EQ(NULL, rpd_layout_find("t6"));
+
+	/*
+	 * Carrying the ARM/W7H capture_us offset over to this descriptor is
+	 * the one mistake that would corrupt the vendor's own frames rather
+	 * than just our reads -- a u64 at +0x18 overwrites type, codec and
+	 * flags in a single store. It fits inside hdr_size, so only the
+	 * written-field overlap check catches it.
+	 */
+	bad = t6;
+	ASSERT_EQ(0, rpd_layout_override(&bad, "capture_us_off", 0x18));
+	ASSERT_EQ(-1, rpd_layout_validate(&bad));
+	PASS();
+}
+
 SUITE(rpd_layout_suite)
 {
 	RUN_TEST(rpd_layout_offsets_match_re);
 	RUN_TEST(rpd_layout_write_offsets_match_re);
 	RUN_TEST(rpd_layout_aliases);
 	RUN_TEST(rpd_layout_from_parameters);
+	RUN_TEST(rpd_layout_t6_from_parameters);
 	RUN_TEST(rpd_layout_overrides);
 }
 
@@ -363,7 +472,10 @@ static uint32_t fake_get32(const uint8_t *p, int off)
 	return v;
 }
 
-static int fake_open(fake_ring_t *fr, const char *layout_name)
+/* Takes the descriptor as a struct, not a name, so a device described
+ * purely by parameters -- the T6 -- is testable without inventing a
+ * built-in profile for it. */
+static int fake_open_layout(fake_ring_t *fr, const rpd_layout_t *layout)
 {
 	strcpy(fr->path, "/tmp/rpd_fake_ring_XXXXXX");
 	fr->fd = mkstemp(fr->path);
@@ -376,8 +488,13 @@ static int fake_open(fake_ring_t *fr, const char *layout_name)
 		return -1;
 	memset(fr->base, 0, FAKE_MAP_SIZE);
 	fr->ring = fr->base + RPD_CTRL_SIZE;
-	fr->layout = rpd_layout_find(layout_name);
+	fr->layout = layout;
 	return 0;
+}
+
+static int fake_open(fake_ring_t *fr, const char *layout_name)
+{
+	return fake_open_layout(fr, rpd_layout_find(layout_name));
 }
 
 static void fake_close(fake_ring_t *fr)
@@ -759,6 +876,54 @@ TEST rpd_ring_oversize_frame_is_skipped(void)
 	PASS();
 }
 
+TEST rpd_ring_t6_layout(void)
+{
+	fake_ring_t fr;
+	rpd_mbuf_t mb;
+	rpd_frame_t f;
+	rpd_layout_t t6;
+	uint8_t buf[4096];
+
+	/* The 0x31-byte descriptor, which is neither the T7's nor the ARM's.
+	 * The reader has to advance by exactly hdr_size + size per frame; off
+	 * by the T7's four bytes and the second frame's descriptor is read
+	 * out of the first frame's payload. */
+	ASSERT_EQ(0, t6_layout(&t6));
+	ASSERT_EQ(0, fake_open_layout(&fr, &t6));
+	ASSERT_EQ(0, rpd_mbuf_open(&mb, fr.path, fr.layout));
+	ASSERT_EQ(0, rpd_mbuf_reader_create(&mb, "raptor", true));
+	ASSERT_EQ(0, rpd_mbuf_reader_filter(&mb, RPD_MEDIA_MAIN | RPD_MEDIA_AUDIO));
+
+	fake_publish_n(&fr, RPD_MEDIA_MAIN, 1, 0x61, 300);
+	fake_publish_n(&fr, RPD_MEDIA_AUDIO, 0, 0x62, 160);
+	/* media_t6 runs a third encoder channel on bit 4; rpd must skip it
+	 * without losing its place in the single shared frame series. */
+	fake_publish_n(&fr, 0x10, 2, 0x63, 120);
+	fake_publish_n(&fr, RPD_MEDIA_MAIN, 2, 0x64, 300);
+	fake_publish_n(&fr, RPD_MEDIA_MAIN, 2, 0x65, 300);
+
+	ASSERT_EQ(300, rpd_mbuf_read(&mb, buf, sizeof(buf), &f));
+	ASSERT_EQ(1u, f.num);
+	ASSERT_EQ(1, f.type);
+	ASSERT_EQ(RPD_MEDIA_MAIN, f.flags);
+	ASSERT_EQ(0x61, buf[0]);
+
+	ASSERT_EQ(160, rpd_mbuf_read(&mb, buf, sizeof(buf), &f));
+	ASSERT_EQ(2u, f.num);
+	ASSERT_EQ(RPD_MEDIA_AUDIO, f.flags);
+	ASSERT_EQ(0x62, buf[0]);
+
+	ASSERT_EQ(300, rpd_mbuf_read(&mb, buf, sizeof(buf), &f));
+	ASSERT_EQ(4u, f.num); /* the 0x10 plane was skipped, not lost */
+	ASSERT_EQ(0x64, buf[0]);
+	ASSERT_FALSE(mb.lost);
+
+	rpd_mbuf_reader_release(&mb);
+	rpd_mbuf_close(&mb);
+	fake_close(&fr);
+	PASS();
+}
+
 SUITE(rpd_ring_suite)
 {
 	RUN_TEST(rpd_ring_reads_filtered_frames);
@@ -768,6 +933,7 @@ SUITE(rpd_ring_suite)
 	RUN_TEST(rpd_ring_slot_bookkeeping);
 	RUN_TEST(rpd_ring_rejects_bad_geometry);
 	RUN_TEST(rpd_ring_arm_layout);
+	RUN_TEST(rpd_ring_t6_layout);
 	RUN_TEST(rpd_ring_oversize_frame_is_skipped);
 }
 
@@ -969,11 +1135,455 @@ TEST rpd_write_does_not_desync_video_reader(void)
 	PASS();
 }
 
+/*
+ * Talkback into the T6 descriptor. Worth its own case because the T6 is
+ * the only device so far whose write side is a strict subset: wall_sec,
+ * codec, samples and khz exist, capture_us does not. put_u64() must skip
+ * the absent field instead of writing eight bytes over type/codec/flags
+ * -- which is exactly what the vendor's own decoder would then mis-read.
+ */
+TEST rpd_write_t6_descriptor(void)
+{
+	fake_ring_t fr;
+	rpd_mbuf_t mb;
+	rpd_layout_t t6;
+	uint8_t aac[64], desc[0x40];
+	uint16_t u16;
+	uint32_t u32;
+
+	memset(aac, 0xa7, sizeof(aac));
+	ASSERT_EQ(0, t6_layout(&t6));
+	ASSERT_EQ(0, fake_open_layout(&fr, &t6));
+	ASSERT_EQ(0, rpd_mbuf_open(&mb, fr.path, fr.layout));
+
+	ASSERT_EQ(0, rpd_mbuf_write_speaker(&mb, aac, sizeof(aac), 1234567));
+
+	fake_desc_at(&fr, 0, desc);
+	memcpy(&u32, desc + t6.off_num, 4);
+	ASSERT_EQ(1u, u32);
+	memcpy(&u32, desc + t6.off_size, 4);
+	ASSERT_EQ(sizeof(aac), u32);
+
+	/* The packed word at +0x18, byte for byte what agora_t6 stores as
+	 * 0x00020400: type 0, codec 4 (AAC), type_flags 0x0002. */
+	ASSERT_EQ(0, desc[0x18]);
+	ASSERT_EQ(RPD_SPEAKER_CODEC_AAC, desc[0x19]);
+	memcpy(&u16, desc + 0x1a, 2);
+	ASSERT_EQ(RPD_MEDIA_SPEAKER, u16);
+
+	memcpy(&u16, desc + t6.off_samples, 2);
+	ASSERT_EQ(RPD_SPEAKER_SAMPLES, u16);
+	memcpy(&u16, desc + t6.off_khz, 2);
+	ASSERT_EQ(RPD_SPEAKER_RATE / 1000, u16);
+	memcpy(&u32, desc + t6.off_wall_sec, 4);
+	ASSERT(u32 > 1600000000u);
+
+	/* The absent capture_us must not have been written anywhere: the
+	 * only non-zero bytes past flags are the two sample hints. */
+	for (int i = 0x1c; i < 0x31; i++) {
+		if (i >= t6.off_samples && i < t6.off_khz + 2)
+			continue;
+		ASSERT_EQ_FMT(0, (int)desc[i], "%d");
+	}
+
+	ASSERT_EQ(0xa7, fr.ring[t6.hdr_size]);
+	ASSERT_EQ(1u, fake_get32(fr.base, RPD_OFF_WRITE_NUM));
+	ASSERT_EQ(sizeof(aac) + (uint32_t)t6.hdr_size, fake_get32(fr.base, RPD_OFF_DATA_LEN));
+
+	rpd_mbuf_close(&mb);
+	fake_close(&fr);
+	PASS();
+}
+
 SUITE(rpd_write_suite)
 {
 	RUN_TEST(rpd_write_fills_vendor_descriptor);
+	RUN_TEST(rpd_write_t6_descriptor);
 	RUN_TEST(rpd_write_refused_without_speaker);
 	RUN_TEST(rpd_write_rejects_oversize);
 	RUN_TEST(rpd_write_read_roundtrip_wraps);
 	RUN_TEST(rpd_write_does_not_desync_video_reader);
+}
+
+/* ================================================================
+ * PTZ -- ctrl's pan motor
+ * ================================================================ */
+
+/*
+ * The whole risk in the PTZ path is twelve bytes whose field ORDER was
+ * read off two binaries. Nothing in a build or on a running device would
+ * notice if it were wrong: ctrl would read a step size where the
+ * direction belongs and move the camera somewhere nobody asked for. So
+ * the wire format is asserted byte for byte against the values agora's
+ * own writer puts there.
+ */
+TEST rpd_ptz_wire_matches_re(void)
+{
+	rpd_ptz_cmd_t cmd = {.ctrl_type = RPD_PTZ_COARSE, .dir = RPD_PTZ_DIR_NEG, .user_id = 0x1234};
+	uint8_t w[RPD_PTZ_WIRE_LEN];
+
+	/* The constants, from ctrl_t6 and agora_t6. */
+	ASSERT_EQ(2, RPD_DISPATCH_CTRL);
+	ASSERT_EQ(0x1004, RPD_MSG_PTZ_CTRL);
+	ASSERT_EQ(7, RPD_SRC_AGORA);
+	ASSERT_EQ(12, RPD_PTZ_WIRE_LEN);
+	ASSERT_EQ(0, RPD_PTZ_FINE);
+	ASSERT_EQ(1, RPD_PTZ_COARSE);
+	ASSERT_EQ(2, RPD_PTZ_ROTATE);
+
+	rpd_ptz_encode(w, &cmd);
+
+	/* ctrl_type at +0x00, little endian. */
+	ASSERT_EQ(0x01, w[0]);
+	ASSERT_EQ(0x00, w[1]);
+	ASSERT_EQ(0x00, w[2]);
+	ASSERT_EQ(0x00, w[3]);
+	/* dir at +0x04 -- and -1 has to arrive as 0xffffffff, not as 1. */
+	ASSERT_EQ(0xff, w[4]);
+	ASSERT_EQ(0xff, w[5]);
+	ASSERT_EQ(0xff, w[6]);
+	ASSERT_EQ(0xff, w[7]);
+	/* user_id at +0x08. */
+	ASSERT_EQ(0x34, w[8]);
+	ASSERT_EQ(0x12, w[9]);
+	ASSERT_EQ(0x00, w[10]);
+	ASSERT_EQ(0x00, w[11]);
+
+	/* A NULL command must not be encoded into a send. */
+	ASSERT_EQ(-EINVAL, rpd_ptz_send(RPD_DISPATCH_CTRL, RPD_MSG_PTZ_CTRL, RPD_SRC_AGORA, NULL));
+	PASS();
+}
+
+/* The defaults are the device's values, and `enabled` is the one that
+ * must stay false: a camera with no motor must not be pokeable by a
+ * typo, and only its raptor.conf can say it has one. */
+TEST rptz_defaults_are_the_device(void)
+{
+	rptz_settings_t s;
+	char err[256];
+
+	rptz_settings_defaults(&s);
+	ASSERT_FALSE(s.enabled);
+	ASSERT_EQ(RPD_DISPATCH_CTRL, s.dispatch);
+	ASSERT_EQ(RPD_MSG_PTZ_CTRL, s.msg_id);
+	ASSERT_EQ(RPD_SRC_AGORA, s.src);
+	ASSERT_EQ(0, s.user_id);
+	ASSERT(s.coarse);
+	ASSERT_FALSE(s.invert);
+	ASSERT_EQ(RPTZ_HTTP_PORT_DEFAULT, s.http_port);
+	ASSERT_STR_EQ("", s.password); /* no password: server mode refuses */
+
+	/* Defaults alone validate; only `enabled` stands in the way. */
+	ASSERT_EQ(0, rptz_settings_check(&s, err, sizeof(err)));
+	PASS();
+}
+
+TEST rptz_verbs_round_trip(void)
+{
+	static const char *names[] = {"left", "right", "stop", "rotate"};
+
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		rptz_verb_t v = rptz_verb_parse(names[i]);
+
+		ASSERT(v != RPTZ_VERB_UNKNOWN);
+		ASSERT_STR_EQ(names[i], rptz_verb_name(v));
+	}
+	ASSERT_EQ(RPTZ_VERB_UNKNOWN, rptz_verb_parse("up"));
+	ASSERT_EQ(RPTZ_VERB_UNKNOWN, rptz_verb_parse(""));
+	ASSERT_EQ(RPTZ_VERB_UNKNOWN, rptz_verb_parse(NULL));
+	PASS();
+}
+
+/*
+ * The verb mapping, which is the second reverse-engineered thing here:
+ * coarse is ctrl_type 1 and fine is 0, stop is dir 0 (not a ctrl_type of
+ * its own), and rotate ignores dir.
+ */
+TEST rptz_resolve_maps_verbs(void)
+{
+	rptz_settings_t s;
+	rpd_ptz_cmd_t c;
+	char err[256] = "";
+
+	rptz_settings_defaults(&s);
+
+	/* Disabled is the default and it refuses with a reason, not silently. */
+	ASSERT_EQ(-1, rptz_resolve(RPTZ_VERB_LEFT, &s, &c, err, sizeof(err)));
+	ASSERT(strstr(err, "enabled") != NULL);
+
+	s.enabled = true;
+	s.user_id = 42;
+
+	ASSERT_EQ(0, rptz_resolve(RPTZ_VERB_RIGHT, &s, &c, err, sizeof(err)));
+	ASSERT_EQ(RPD_PTZ_COARSE, c.ctrl_type);
+	ASSERT_EQ(1, c.dir);
+	ASSERT_EQ(42, c.user_id);
+
+	ASSERT_EQ(0, rptz_resolve(RPTZ_VERB_LEFT, &s, &c, err, sizeof(err)));
+	ASSERT_EQ(-1, c.dir);
+
+	/* invert swaps the names and nothing else. */
+	s.invert = true;
+	ASSERT_EQ(0, rptz_resolve(RPTZ_VERB_LEFT, &s, &c, err, sizeof(err)));
+	ASSERT_EQ(1, c.dir);
+	ASSERT_EQ(0, rptz_resolve(RPTZ_VERB_RIGHT, &s, &c, err, sizeof(err)));
+	ASSERT_EQ(-1, c.dir);
+	s.invert = false;
+
+	/* Fine steps are a different ctrl_type, not a different direction. */
+	s.coarse = false;
+	ASSERT_EQ(0, rptz_resolve(RPTZ_VERB_RIGHT, &s, &c, err, sizeof(err)));
+	ASSERT_EQ(RPD_PTZ_FINE, c.ctrl_type);
+	ASSERT_EQ(1, c.dir);
+	s.coarse = true;
+
+	/* stop keys off dir == 0 and keeps the configured step type. */
+	ASSERT_EQ(0, rptz_resolve(RPTZ_VERB_STOP, &s, &c, err, sizeof(err)));
+	ASSERT_EQ(RPD_PTZ_COARSE, c.ctrl_type);
+	ASSERT_EQ(0, c.dir);
+
+	/* rotate is its own ctrl_type and ignores direction. */
+	s.invert = true;
+	ASSERT_EQ(0, rptz_resolve(RPTZ_VERB_ROTATE, &s, &c, err, sizeof(err)));
+	ASSERT_EQ(RPD_PTZ_ROTATE, c.ctrl_type);
+	ASSERT_EQ(0, c.dir);
+
+	/* An unknown verb cannot reach the motor. */
+	ASSERT_EQ(-1, rptz_resolve(RPTZ_VERB_UNKNOWN, &s, &c, err, sizeof(err)));
+	PASS();
+}
+
+/*
+ * A module id outside libbase's own range is worse than an error: its
+ * dispatch_send_msg tests `dst - 1u < 0x14` and does nothing outside it,
+ * so the send would look like it worked and the camera would not move.
+ */
+TEST rptz_settings_reject_out_of_range(void)
+{
+	rptz_settings_t s;
+	rpd_ptz_cmd_t c;
+	char err[256];
+
+	rptz_settings_defaults(&s);
+	s.enabled = true;
+
+	s.dispatch = 0;
+	ASSERT_EQ(-1, rptz_settings_check(&s, err, sizeof(err)));
+	ASSERT(strstr(err, "1..20") != NULL);
+	/* and resolve refuses too, so no path reaches the queue */
+	ASSERT_EQ(-1, rptz_resolve(RPTZ_VERB_LEFT, &s, &c, err, sizeof(err)));
+
+	s.dispatch = 21;
+	ASSERT_EQ(-1, rptz_settings_check(&s, err, sizeof(err)));
+	s.dispatch = RPD_DISPATCH_CTRL;
+
+	s.msg_id = 0;
+	ASSERT_EQ(-1, rptz_settings_check(&s, err, sizeof(err)));
+	s.msg_id = 0x10000;
+	ASSERT_EQ(-1, rptz_settings_check(&s, err, sizeof(err)));
+	s.msg_id = RPD_MSG_PTZ_CTRL;
+
+	s.src = 0x10000;
+	ASSERT_EQ(-1, rptz_settings_check(&s, err, sizeof(err)));
+	s.src = RPD_SRC_AGORA;
+
+	s.http_port = 0;
+	ASSERT_EQ(-1, rptz_settings_check(&s, err, sizeof(err)));
+	s.http_port = 65536;
+	ASSERT_EQ(-1, rptz_settings_check(&s, err, sizeof(err)));
+	s.http_port = RPTZ_HTTP_PORT_DEFAULT;
+
+	ASSERT_EQ(0, rptz_settings_check(&s, err, sizeof(err)));
+	PASS();
+}
+
+/* ---- server mode: rptz_http_handle --------------------------------- */
+
+static void http_settings(rptz_settings_t *s)
+{
+	rptz_settings_defaults(s);
+	s->enabled = true;
+	strcpy(s->password, "localkit");
+}
+
+static void http_req(const char *head, const rptz_settings_t *s, rptz_http_result_t *r)
+{
+	rptz_http_handle(head, strlen(head), s, r);
+}
+
+TEST rptz_http_moves_with_the_password(void)
+{
+	rptz_settings_t s;
+	rptz_http_result_t r;
+
+	http_settings(&s);
+	http_req("GET /ptz?cmd=left&password=localkit HTTP/1.1\r\nHost: t6\r\n\r\n", &s, &r);
+	ASSERT_EQ(200, r.status);
+	ASSERT(r.send);
+	ASSERT_EQ(RPTZ_VERB_LEFT, r.verb);
+	/* exactly what `rptz left` sends -- the server adds no mapping */
+	ASSERT_EQ(RPD_PTZ_COARSE, r.cmd.ctrl_type);
+	ASSERT_EQ(RPD_PTZ_DIR_NEG, r.cmd.dir);
+	ASSERT_EQ(0, r.cmd.user_id);
+	ASSERT(strstr(r.body, "\"ok\":true") != NULL);
+	ASSERT(strstr(r.body, "\"cmd\":\"left\"") != NULL);
+
+	/* parameter order does not matter, and the other verbs map too */
+	http_req("GET /ptz?password=localkit&cmd=stop HTTP/1.0\r\n\r\n", &s, &r);
+	ASSERT_EQ(200, r.status);
+	ASSERT_EQ(RPD_PTZ_DIR_STOP, r.cmd.dir);
+	http_req("GET /ptz?cmd=rotate&password=localkit HTTP/1.1\n\n", &s, &r);
+	ASSERT_EQ(200, r.status);
+	ASSERT_EQ(RPD_PTZ_ROTATE, r.cmd.ctrl_type);
+
+	/* invert from the config applies to HTTP exactly as to the CLI */
+	s.invert = true;
+	http_req("GET /ptz?cmd=left&password=localkit HTTP/1.1\r\n\r\n", &s, &r);
+	ASSERT_EQ(RPD_PTZ_DIR_POS, r.cmd.dir);
+	PASS();
+}
+
+TEST rptz_http_refuses_without_the_password(void)
+{
+	static const char *bad[] = {
+		"GET /ptz?cmd=left HTTP/1.1\r\n\r\n",                     /* missing */
+		"GET /ptz?cmd=left&password= HTTP/1.1\r\n\r\n",           /* empty */
+		"GET /ptz?cmd=left&password HTTP/1.1\r\n\r\n",            /* no '=' */
+		"GET /ptz?cmd=left&password=localki HTTP/1.1\r\n\r\n",    /* prefix */
+		"GET /ptz?cmd=left&password=localkitX HTTP/1.1\r\n\r\n",  /* longer */
+		"GET /ptz?cmd=left&password=LOCALKIT HTTP/1.1\r\n\r\n",   /* case */
+		"GET /ptz?cmd=left&password=localkit%00 HTTP/1.1\r\n\r\n", /* NUL */
+		"GET /ptz?cmd=left&password=localkit%2 HTTP/1.1\r\n\r\n",  /* cut escape */
+		/* twice: no "which one wins" */
+		"GET /ptz?cmd=left&password=x&password=localkit HTTP/1.1\r\n\r\n",
+		"GET /ptz?cmd=left&passwordx=localkit HTTP/1.1\r\n\r\n",  /* other key */
+	};
+	rptz_settings_t s;
+	rptz_http_result_t r;
+
+	http_settings(&s);
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		http_req(bad[i], &s, &r);
+		ASSERT_EQ_FMTm(bad[i], 403, r.status, "%d");
+		ASSERT_FALSEm(bad[i], r.send);
+	}
+
+	/* percent-encoding is decoded, so a UI may encode the password */
+	http_req("GET /ptz?cmd=left&password=local%6bit HTTP/1.1\r\n\r\n", &s, &r);
+	ASSERT_EQ(200, r.status);
+
+	/* a server with no configured password matches nothing, not "" */
+	s.password[0] = '\0';
+	http_req("GET /ptz?cmd=left&password= HTTP/1.1\r\n\r\n", &s, &r);
+	ASSERT_EQ(403, r.status);
+	ASSERT_FALSE(r.send);
+	PASS();
+}
+
+TEST rptz_http_refuses_what_it_does_not_route(void)
+{
+	rptz_settings_t s;
+	rptz_http_result_t r;
+
+	http_settings(&s);
+
+	http_req("POST /ptz?cmd=left&password=localkit HTTP/1.1\r\n\r\n", &s, &r);
+	ASSERT_EQ(405, r.status);
+	ASSERT_FALSE(r.send);
+	http_req("GETX /ptz?cmd=left&password=localkit HTTP/1.1\r\n\r\n", &s, &r);
+	ASSERT_EQ(405, r.status);
+
+	http_req("GET / HTTP/1.1\r\n\r\n", &s, &r);
+	ASSERT_EQ(404, r.status);
+	http_req("GET /ptzz?cmd=left&password=localkit HTTP/1.1\r\n\r\n", &s, &r);
+	ASSERT_EQ(404, r.status);
+	ASSERT_FALSE(r.send);
+
+	/* authenticated, but no or an unknown verb */
+	http_req("GET /ptz?password=localkit HTTP/1.1\r\n\r\n", &s, &r);
+	ASSERT_EQ(400, r.status);
+	http_req("GET /ptz?cmd=up&password=localkit HTTP/1.1\r\n\r\n", &s, &r);
+	ASSERT_EQ(400, r.status);
+	ASSERT_FALSE(r.send);
+	http_req("GET /ptz?cmd=left&cmd=right&password=localkit HTTP/1.1\r\n\r\n", &s, &r);
+	ASSERT_EQ(400, r.status);
+	ASSERT_FALSE(r.send);
+
+	/* malformed request lines */
+	http_req("", &s, &r);
+	ASSERT_EQ(400, r.status);
+	http_req("GET /ptz?cmd=left&password=localkit", &s, &r); /* no line end */
+	ASSERT_EQ(400, r.status);
+	http_req("GET /ptz?cmd=left&password=localkit\r\n\r\n", &s, &r); /* no version */
+	ASSERT_EQ(400, r.status);
+	http_req("GET  HTTP/1.1\r\n\r\n", &s, &r);
+	ASSERT_EQ(400, r.status);
+	ASSERT_FALSE(r.send);
+	PASS();
+}
+
+TEST rptz_http_honours_a_disabled_ptz(void)
+{
+	rptz_settings_t s;
+	rptz_http_result_t r;
+
+	http_settings(&s);
+	s.enabled = false;
+	http_req("GET /ptz?cmd=left&password=localkit HTTP/1.1\r\n\r\n", &s, &r);
+	ASSERT_EQ(503, r.status);
+	ASSERT_FALSE(r.send);
+	/* the error text is embedded as JSON and must stay valid */
+	ASSERT(strncmp(r.body, "{\"ok\":false,\"error\":\"", 21) == 0);
+	ASSERT_EQ('}', r.body[strlen(r.body) - 1]);
+	PASS();
+}
+
+TEST rptz_http_survives_hostile_input(void)
+{
+	rptz_settings_t s;
+	rptz_http_result_t r;
+	char big[RPTZ_HTTP_REQ_MAX * 2];
+
+	http_settings(&s);
+
+	/* a value longer than any buffer is refused, not truncated */
+	memset(big, 0, sizeof(big));
+	strcpy(big, "GET /ptz?cmd=left&password=localkit");
+	memset(big + strlen(big), 'A', 300);
+	strcat(big, " HTTP/1.1\r\n\r\n");
+	http_req(big, &s, &r);
+	ASSERT_EQ(403, r.status);
+
+	/* an oversized head is cut at RPTZ_HTTP_REQ_MAX, never read past */
+	memset(big, 'A', sizeof(big) - 1);
+	big[sizeof(big) - 1] = '\0';
+	memcpy(big, "GET /ptz?", 9);
+	http_req(big, &s, &r);
+	ASSERT_EQ(400, r.status);
+	ASSERT_FALSE(r.send);
+
+	/* not NUL-terminated: only `len` bytes are looked at */
+	{
+		const char head[] = "GET /ptz?cmd=left&password=localkit HTTP/1.1\r\n";
+		char exact[sizeof(head) - 1];
+
+		memcpy(exact, head, sizeof(exact));
+		rptz_http_handle(exact, sizeof(exact), &s, &r);
+		ASSERT_EQ(200, r.status);
+	}
+	PASS();
+}
+
+SUITE(rpd_ptz_suite)
+{
+	RUN_TEST(rpd_ptz_wire_matches_re);
+	RUN_TEST(rptz_defaults_are_the_device);
+	RUN_TEST(rptz_verbs_round_trip);
+	RUN_TEST(rptz_resolve_maps_verbs);
+	RUN_TEST(rptz_settings_reject_out_of_range);
+	RUN_TEST(rptz_http_moves_with_the_password);
+	RUN_TEST(rptz_http_refuses_without_the_password);
+	RUN_TEST(rptz_http_refuses_what_it_does_not_route);
+	RUN_TEST(rptz_http_honours_a_disabled_ptz);
+	RUN_TEST(rptz_http_survives_hostile_input);
 }
