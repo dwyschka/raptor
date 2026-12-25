@@ -213,6 +213,7 @@ int main(int argc, char **argv)
 
 	goto cleanup;
 
+#ifdef COMPY_HAS_TLS
 early_exit:
 	/* nothing was initialised past the config: no server to deinit */
 	if (srv.auth)
@@ -221,6 +222,7 @@ early_exit:
 	rss_config_free(dctx.cfg);
 	rss_daemon_cleanup("rsd");
 	return ret;
+#endif
 
 cleanup:
 	/* Clients first: closing a TLS client uses the context it was made with */

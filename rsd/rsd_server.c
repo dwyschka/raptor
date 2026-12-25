@@ -225,9 +225,9 @@ static bool evict_unauthenticated(rsd_server_t *srv)
 static void admit_client(rsd_server_t *srv, int fd, const struct sockaddr_storage *addrp,
 			 void *tls);
 
+#ifdef COMPY_HAS_TLS
 static void handshake_start(rsd_server_t *srv, int fd, const struct sockaddr_storage *addr);
 
-#ifdef COMPY_HAS_TLS
 static void *handshake_thread(void *arg)
 {
 	rsd_handshake_t *h = arg;
