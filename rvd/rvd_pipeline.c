@@ -6,6 +6,7 @@
  * SHM ring buffers.
  */
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,9 @@
 #include <unistd.h>
 
 #include "rvd.h"
+#include "rvd_ring_size.h"
+#include "rvd_osd_pool.h"
+#include "rvd_image.h"
 
 #define RVD_PAGE_SIZE 4096u
 
@@ -229,6 +233,88 @@ static void load_stream_config(rss_config_t *cfg, const char *section, rvd_strea
 
 /* ── ISP tuning defaults from [image], shared by every backend whose
  * table carries the isp ops (the v4l2 backend inherits them). ── */
+
+/* The HAL's caps for an [image] knob, or NULL where it publishes none. */
+static const rss_isp_knob_t *img_caps(rvd_state_t *st, const char *key, rss_isp_knob_t *caps)
+{
+	if (!st->ops->isp_get_knob_caps ||
+	    st->ops->isp_get_knob_caps(st->hal_ctx, key, caps) != RSS_OK)
+		return NULL;
+	return caps;
+}
+
+/* Say so when the HAL refuses a start-up value, out of range for this
+ * camera's units most often; get-isp's caps give the range. A knob this
+ * camera cannot set is reported only where the config names it, and as
+ * information: rvd sets every knob, most cameras lack some, and a shared
+ * config may name them (Thingino's names sinter and temper on a T41). */
+static void img_refused(const char *key, bool named, int v, int ret)
+{
+	if (ret == RSS_OK)
+		return;
+	if (ret == RSS_ERR_NOTSUP) {
+		if (named)
+			RSS_INFO("[image] %s: this camera cannot set it; ignored", key);
+		return;
+	}
+	if (v == RSS_ISP_AUTO)
+		RSS_WARN("[image] %s = auto: refused by the HAL (%d)", key, ret);
+	else
+		RSS_WARN("[image] %s = %d: refused by the HAL (%d); get-isp caps has its range",
+			 key, v, ret);
+}
+
+/*
+ * What an [image] knob starts at: the config's number or "auto", else the
+ * rule in rvd_image.h. True with *out to set; *named says whether the config
+ * named the knob. A knob the config leaves out is listed by config-get-section
+ * with what rvd starts it at, a number or "auto", as before the caps.
+ */
+static bool img_start(rvd_state_t *st, const char *key, int legacy, int *out, bool *named)
+{
+	rss_isp_knob_t caps;
+	const rss_isp_knob_t *cp = img_caps(st, key, &caps);
+	const char *s = rss_config_get_str(st->cfg, "image", key, NULL);
+	int val = 0;
+	rvd_image_action_t a;
+
+	*named = rvd_image_parse(s, &val);
+	if (s && *s && !*named)
+		RSS_WARN("[image] %s = %s: not a number or auto; ignored", key, s);
+	a = rvd_image_start_value(*named, val, cp, legacy, out);
+
+	if (a == RVD_IMAGE_LEAVE)
+		RSS_DEBUG("  %s: left to the tuning", key);
+	else if (a == RVD_IMAGE_NO_AUTO)
+		RSS_WARN("[image] %s = auto: this camera's %s has no auto mode; left as it is", key,
+			 key);
+	else if (a == RVD_IMAGE_CLAMPED)
+		RSS_WARN("[image] %s = %d: outside this camera's %d..%d; set to %d", key, val,
+			 cp->min, cp->max, *out);
+	else if (*out == RSS_ISP_AUTO)
+		RSS_DEBUG("  %s=auto", key);
+	else
+		RSS_DEBUG("  %s=%d", key, *out);
+
+	if (!*named) {
+		char shown[16];
+		if (a == RVD_IMAGE_LEAVE)
+			snprintf(shown, sizeof(shown), "auto");
+		else
+			snprintf(shown, sizeof(shown), "%d", *out);
+		rss_config_get_str(st->cfg, "image", key, shown);
+	}
+	return a == RVD_IMAGE_SET || a == RVD_IMAGE_CLAMPED;
+}
+
+#define IMG_KNOB(key, legacy, op)                                                                  \
+	do {                                                                                       \
+		int v_;                                                                            \
+		bool n_;                                                                           \
+		if (img_start(st, key, legacy, &v_, &n_))                                          \
+			img_refused(key, n_, v_, RSS_HAL_CALL(st->ops, op, st->hal_ctx, v_));      \
+	} while (0)
+
 static void rvd_apply_image_defaults(rvd_state_t *st)
 {
 	rss_config_t *cfg = st->cfg;
@@ -236,54 +322,79 @@ static void rvd_apply_image_defaults(rvd_state_t *st)
 	int ret;
 
 	const char *img = "image";
-	int brightness = rss_config_get_int(cfg, img, "brightness", 128);
-	int contrast = rss_config_get_int(cfg, img, "contrast", 128);
-	int saturation = rss_config_get_int(cfg, img, "saturation", 128);
-	int sharpness = rss_config_get_int(cfg, img, "sharpness", 128);
-	int sinter = rss_config_get_int(cfg, img, "sinter", 128);
-	int temper = rss_config_get_int(cfg, img, "temper", 128);
-	int hue = rss_config_get_int(cfg, img, "hue", 128);
-	int ae_comp = rss_config_get_int(cfg, img, "ae_comp", 128);
 	int max_again = rss_config_get_int(cfg, img, "max_again", 160);
 	int max_dgain = rss_config_get_int(cfg, img, "max_dgain", 80);
-	int dpc = rss_config_get_int(cfg, img, "dpc_strength", 128);
-	int drc = rss_config_get_int(cfg, img, "drc_strength", 128);
-	int highlight = rss_config_get_int(cfg, img, "highlight_depress", 0);
-	int backlight = rss_config_get_int(cfg, img, "backlight_comp", 0);
-	uint8_t defog = (uint8_t)rss_config_get_int(cfg, img, "defog_strength", 128);
+	int wdr = rss_config_get_int(cfg, img, "wdr", -1);
 	int hflip = rss_config_get_int(cfg, img, "hflip", 0);
 	int vflip = rss_config_get_int(cfg, img, "vflip", 0);
 	int antiflicker = rss_config_get_int(cfg, multi ? "sensor0" : "sensor", "antiflicker", 2);
 
-	RSS_HAL_CALL(st->ops, isp_set_brightness, st->hal_ctx, brightness);
-	RSS_HAL_CALL(st->ops, isp_set_contrast, st->hal_ctx, contrast);
-	RSS_HAL_CALL(st->ops, isp_set_saturation, st->hal_ctx, saturation);
-	RSS_HAL_CALL(st->ops, isp_set_sharpness, st->hal_ctx, sharpness);
-	RSS_HAL_CALL(st->ops, isp_set_sinter_strength, st->hal_ctx, sinter);
-	RSS_HAL_CALL(st->ops, isp_set_temper_strength, st->hal_ctx, temper);
-	RSS_HAL_CALL(st->ops, isp_set_hue, st->hal_ctx, hue);
-	RSS_HAL_CALL(st->ops, isp_set_ae_comp, st->hal_ctx, ae_comp);
+	RSS_DEBUG("isp tuning:");
+	IMG_KNOB("brightness", 128, isp_set_brightness);
+	IMG_KNOB("contrast", 128, isp_set_contrast);
+	IMG_KNOB("saturation", 128, isp_set_saturation);
+	IMG_KNOB("sharpness", 128, isp_set_sharpness);
+	IMG_KNOB("sinter", 128, isp_set_sinter_strength);
+	IMG_KNOB("temper", 128, isp_set_temper_strength);
+	IMG_KNOB("hue", 128, isp_set_hue);
+	IMG_KNOB("ae_comp", 128, isp_set_ae_comp);
 	RSS_HAL_CALL(st->ops, isp_set_max_again, st->hal_ctx, max_again);
 	RSS_HAL_CALL(st->ops, isp_set_max_dgain, st->hal_ctx, max_dgain);
-	RSS_HAL_CALL(st->ops, isp_set_dpc_strength, st->hal_ctx, dpc);
-	RSS_HAL_CALL(st->ops, isp_set_drc_strength, st->hal_ctx, drc);
-	RSS_HAL_CALL(st->ops, isp_set_highlight_depress, st->hal_ctx, highlight);
-	RSS_HAL_CALL(st->ops, isp_set_backlight_comp, st->hal_ctx, backlight);
-	RSS_HAL_CALL(st->ops, isp_set_defog_strength_adv, st->hal_ctx, &defog);
+	IMG_KNOB("dpc_strength", 128, isp_set_dpc_strength);
+	IMG_KNOB("drc_strength", 128, isp_set_drc_strength);
+	IMG_KNOB("highlight_depress", 0, isp_set_highlight_depress);
+	IMG_KNOB("backlight_comp", 0, isp_set_backlight_comp);
+	{
+		/* A number goes through the byte-wide _adv op, as it always has; auto,
+		 * or a knob the tuning can take back, needs the int setter. */
+		rss_isp_knob_t caps;
+		const rss_isp_knob_t *cp = img_caps(st, "defog_strength", &caps);
+		int v;
+		bool named;
+		if (img_start(st, "defog_strength", 128, &v, &named)) {
+			if (v == RSS_ISP_AUTO || (cp && cp->has_auto)) {
+				img_refused("defog_strength", named, v,
+					    RSS_HAL_CALL(st->ops, isp_set_defog_strength,
+							 st->hal_ctx, v));
+			} else {
+				uint8_t defog = (uint8_t)v;
+				RSS_HAL_CALL(st->ops, isp_set_defog_strength_adv, st->hal_ctx,
+					     &defog);
+			}
+		}
+	}
+	/* unset leaves the sensor tuning's own WDR setting */
+	if (wdr >= 0)
+		RSS_HAL_CALL(st->ops, isp_wdr_enable, st->hal_ctx, wdr);
 	RSS_HAL_CALL(st->ops, isp_set_running_mode, st->hal_ctx, RSS_ISP_DAY);
+	st->isp_mode = RSS_ISP_DAY;
 	ret = RSS_HAL_CALL(st->ops, isp_set_bypass, st->hal_ctx, 1);
 	RSS_HAL_CALL(st->ops, isp_set_antiflicker, st->hal_ctx, antiflicker);
 	RSS_HAL_CALL(st->ops, isp_set_hflip, st->hal_ctx, hflip);
 	RSS_HAL_CALL(st->ops, isp_set_vflip, st->hal_ctx, vflip);
 
-	RSS_DEBUG("isp tuning: brightness=%d contrast=%d saturation=%d "
-		  "sharpness=%d",
-		  brightness, contrast, saturation, sharpness);
-	RSS_DEBUG("  sinter=%d temper=%d hue=%d ae_comp=%d", sinter, temper, hue, ae_comp);
-	RSS_DEBUG("  max_again=%d max_dgain=%d dpc=%d drc=%d", max_again, max_dgain, dpc, drc);
-	RSS_DEBUG("  highlight=%d backlight=%d defog=%d", highlight, backlight, defog);
+	RSS_DEBUG("  max_again=%d max_dgain=%d wdr=%d", max_again, max_dgain, wdr);
 	RSS_DEBUG("  hflip=%d vflip=%d antiflicker=%d bypass=%d", hflip, vflip, antiflicker,
 		  ret == RSS_OK);
+}
+
+#undef IMG_KNOB
+
+/* T32 loses a flip set before the channels run (get-isp reads 0/0), so the
+ * configured one is applied again once they do. Single sensor: the
+ * per-sensor path sets its own. */
+void rvd_apply_flip(rvd_state_t *st)
+{
+	if (st->sensor_count > 1)
+		return;
+	int hflip = rss_config_get_int(st->cfg, "image", "hflip", 0);
+	int vflip = rss_config_get_int(st->cfg, "image", "vflip", 0);
+	if (!hflip && !vflip)
+		return;
+	int hr = RSS_HAL_CALL(st->ops, isp_set_hflip, st->hal_ctx, hflip);
+	int vr = RSS_HAL_CALL(st->ops, isp_set_vflip, st->hal_ctx, vflip);
+	RSS_DEBUG("flip re-applied after stream start: hflip=%d (%d) vflip=%d (%d)", hflip, hr,
+		  vflip, vr);
 }
 
 static int read_sensor_proc_int(int idx, const char *key, int base, int def);
@@ -370,6 +481,7 @@ static int rvd_pipeline_init_v4l2(rvd_state_t *st)
 	stream->chn = 0;
 	stream->sensor_idx = 0;
 	rss_strlcpy(stream->cfg_sect, "stream0", sizeof(stream->cfg_sect));
+	rss_strlcpy(stream->ring_type, "main", sizeof(stream->ring_type));
 	if (stream->enc_cfg.codec != RSS_CODEC_H264) {
 		RSS_FATAL("V4L2 backend currently requires stream0 codec=h264");
 		return RSS_ERR_NOTSUP;
@@ -402,6 +514,140 @@ static int rvd_pipeline_init_v4l2(rvd_state_t *st)
 	RSS_INFO("pipeline ready: V4L2 %s -> OpenIMP AVC -> main ring", device);
 	return RSS_OK;
 }
+
+#ifdef PLATFORM_NA51055
+/*
+ * Novatek HDAL: like v4l2 there is no framesource; the backend's encoder
+ * slot owns capture -> ISP -> encoder. The sensor is whatever nvt_sen_*
+ * module the board loaded, its pins come from /etc/sensor, so an empty
+ * sensor config is the normal case.
+ */
+static int rvd_pipeline_init_novatek(rvd_state_t *st)
+{
+	rss_multi_sensor_config_t multi_cfg = {0};
+	rvd_stream_t *stream = &st->streams[0];
+	const char *model = rss_config_get_str(st->cfg, "sensor", "model", NULL);
+	int ret;
+
+	st->sensor_count = 1;
+	st->stream_count = 1;
+	st->jpeg_count = 0;
+	st->refmode = false;
+	st->refmode_shm = false;
+	st->osd_enabled = rss_config_get_bool(st->cfg, "osd", "enabled", true);
+	st->use_isp_osd = false;
+	st->ivs_enabled = false;
+	atomic_store(&st->ivs_active, false);
+
+	if (model && model[0])
+		rss_strlcpy(multi_cfg.sensors[0].name, model, sizeof(multi_cfg.sensors[0].name));
+	/* boot 1 = the sensor's two-exposure HDR mode, fixed for the run. Two
+	 * exposures per frame stop the sensor modes at 30 fps, and the HAL
+	 * commits direct capture and its pools at init, so a faster main
+	 * stream runs linear instead of failing to start. */
+	int boot = rss_config_get_int(st->cfg, "sensor", "boot", 0);
+	int fps0 = rss_config_get_int(st->cfg, "stream0", "fps", 30);
+	if (boot == 1 && fps0 > 30) {
+		RSS_WARN("sensor HDR runs up to 30 fps; stream0 at %d fps runs linear", fps0);
+		boot = 0;
+	}
+	multi_cfg.sensors[0].default_boot = boot;
+	multi_cfg.sensor_count = 1;
+	ret = RSS_HAL_CALL(st->ops, init, st->hal_ctx, &multi_cfg);
+	if (ret != RSS_OK) {
+		RSS_FATAL("HAL init failed: %d", ret);
+		return ret;
+	}
+	st->hal_initialized = true;
+	rvd_apply_image_defaults(st);
+
+	load_stream_config(st->cfg, "stream0", stream, 1920, 1080, 30, 8000000);
+	stream->fs_chn = 0;
+	stream->chn = 0;
+	stream->sensor_idx = 0;
+	rss_strlcpy(stream->cfg_sect, "stream0", sizeof(stream->cfg_sect));
+	rss_strlcpy(stream->ring_type, "main", sizeof(stream->ring_type));
+	st->sensor_base_fps_num = stream->enc_cfg.fps_num;
+	st->sensor_base_fps_den = stream->enc_cfg.fps_den;
+
+	/* The sub stream is a second ISP output scaled from the same capture. */
+	if (rss_config_get_bool(st->cfg, "stream1", "enabled", true)) {
+		rvd_stream_t *sub = &st->streams[1];
+
+		load_stream_config(st->cfg, "stream1", sub, 640, 360, stream->enc_cfg.fps_num,
+				   1000000);
+		sub->fs_chn = 1;
+		sub->chn = 1;
+		sub->sensor_idx = 0;
+		rss_strlcpy(sub->cfg_sect, "stream1", sizeof(sub->cfg_sect));
+		rss_strlcpy(sub->ring_type, "sub", sizeof(sub->ring_type));
+		st->stream_count = 2;
+	}
+
+	/* JPEG snapshots: one per video stream, each its own ISP output and
+	 * encoder channel after the video ones, as on the IMP path. */
+	for (int j = 0; j < RVD_MAX_JPEG; j++)
+		st->jpeg_streams[j] = -1;
+	if (rss_config_get_bool(st->cfg, "jpeg", "enabled", true)) {
+		int def_quality = rss_config_get_int(st->cfg, "jpeg", "quality", 75);
+		int def_fps = rss_config_get_int(st->cfg, "jpeg", "fps", 1);
+		int video_count = st->stream_count;
+
+		for (int v = 0; v < video_count && st->jpeg_count < RVD_MAX_JPEG; v++) {
+			const char *sect = st->streams[v].cfg_sect;
+			rvd_stream_t *js = &st->streams[st->stream_count];
+			int quality, fps;
+
+			if (!rss_config_get_bool(st->cfg, sect, "jpeg", true))
+				continue;
+			quality = rss_config_get_int(st->cfg, sect, "jpeg_quality", def_quality);
+			quality = quality < 1 ? 1 : quality > 100 ? 100 : quality;
+			fps = rss_config_get_int(st->cfg, sect, "jpeg_fps", def_fps);
+			if (fps < 1)
+				fps = 1;
+			js->enc_cfg = (rss_video_config_t){
+				.codec = RSS_CODEC_JPEG,
+				.width = st->streams[v].enc_cfg.width,
+				.height = st->streams[v].enc_cfg.height,
+				.fps_num = (uint32_t)fps,
+				.fps_den = 1,
+				.init_qp = (int16_t)quality,
+			};
+			js->fs_chn = st->streams[v].fs_chn;
+			js->chn = video_count + st->jpeg_count;
+			js->sensor_idx = 0;
+			st->jpeg_sensor[st->jpeg_count] = 0;
+			st->jpeg_local[st->jpeg_count] = st->jpeg_count;
+			rss_strlcpy(js->cfg_sect, sect, sizeof(js->cfg_sect));
+			js->is_jpeg = true;
+			js->jpeg_idle = rss_config_get_bool(st->cfg, "jpeg", "idle", true);
+			st->jpeg_streams[st->jpeg_count++] = st->stream_count++;
+		}
+	}
+
+	if (rss_config_get_bool(st->cfg, "motion", "enabled", false))
+		RSS_WARN("Novatek backend has no IVS yet; motion is disabled");
+
+	for (int i = 0; i < st->stream_count; i++) {
+		ret = rvd_stream_init(st, i);
+		if (ret != RSS_OK)
+			return ret;
+		/* Encoder stamps: the no-framesource path skips OSD setup. */
+		if (st->osd_enabled && !st->streams[i].is_jpeg) {
+			RSS_HAL_CALL(st->ops, osd_create_group, st->hal_ctx, st->streams[i].chn);
+			rvd_osd_init_stream(st, i);
+			RSS_HAL_CALL(st->ops, osd_start, st->hal_ctx, st->streams[i].chn);
+		}
+		RSS_INFO("stream%d: HDAL capture -> ISP -> %s %ux%u", i,
+			 st->streams[i].is_jpeg				  ? "JPEG"
+			 : st->streams[i].enc_cfg.codec == RSS_CODEC_H265 ? "H.265"
+									  : "H.264",
+			 st->streams[i].enc_cfg.width, st->streams[i].enc_cfg.height);
+	}
+	st->pipeline_ready = true;
+	return RSS_OK;
+}
+#endif
 
 /* Load one stream's config from INI section */
 static void load_stream_config(rss_config_t *cfg, const char *section, rvd_stream_t *s,
@@ -564,18 +810,92 @@ static void load_sensor_from_section(rss_config_t *cfg, const char *section,
 }
 
 /* FS channel base for a given sensor index (hardware mapping) */
-static int fs_base_channel(int sensor_idx)
+/* On T32/T33 the ISP driver's direct_mode decides which mains go straight
+ * to the encoder, and libimp cannot run against it: an IVDC encoder over a
+ * memory-mode ISP never receives a frame, and a memory-mode encoder over a
+ * direct ISP rebooted a T32LQ. Where the HAL can read the driver, the
+ * driver wins over the config's ivdc. */
+static void apply_isp_direct_mode(rvd_state_t *st, rss_config_t *cfg)
 {
-	return sensor_idx * 3; /* sensor 0→0, sensor 1→3, sensor 2→6 */
+	int n = 0;
+	int ret = RSS_HAL_CALL(st->ops, isp_get_direct_sensors, st->hal_ctx, &n);
+
+	st->direct_sensors = -1;
+	if (ret == RSS_ERR_NOTSUP)
+		return;
+	if (ret != RSS_OK) {
+		RSS_WARN("ISP direct mode unreadable (%d); trusting the configured ivdc", ret);
+		return;
+	}
+	st->direct_sensors = n;
+
+	for (int i = 0; i < st->stream_count; i++) {
+		rvd_stream_t *s = &st->streams[i];
+		if (s->fs_chn % RVD_FS_PER_SENSOR != 0)
+			continue;
+		bool want = s->sensor_idx < n;
+		if (rss_config_get_str(cfg, s->cfg_sect, "ivdc", NULL) && s->enc_cfg.ivdc != want)
+			RSS_WARN("[%s] ivdc = %s, but the ISP driver was loaded with "
+				 "direct_mode=%d; "
+				 "encoding %s",
+				 s->cfg_sect, s->enc_cfg.ivdc ? "true" : "false", n,
+				 want ? "straight from the ISP" : "from memory");
+		s->enc_cfg.ivdc = want;
+		if (want)
+			RSS_INFO("%s: IVDC, the ISP driver feeds it straight to the encoder",
+				 s->cfg_sect);
+	}
+
+	/* A direct sensor's other channels encode behind its IVDC main and hand
+	 * their buffers back late: with two, the ISP dropped a third of a T32LQ
+	 * sub stream's frames (19 of 29 fps). A third buffer keeps them. */
+	for (int i = 0; i < st->stream_count; i++) {
+		rvd_stream_t *s = &st->streams[i];
+		if (s->fs_chn % RVD_FS_PER_SENSOR == 0 || s->sensor_idx >= n || !s->nr_vbs_auto ||
+		    s->fs_cfg.nr_vbs >= 3)
+			continue;
+		s->fs_cfg.nr_vbs = 3;
+		RSS_INFO("%s: 3 frame buffers beside an IVDC main", s->cfg_sect);
+	}
 }
 
-/* Ring name for a sensor/stream combination */
-static void get_ring_name(int sensor_idx, const char *type, char *buf, size_t len)
+static int fs_base_channel(int sensor_idx)
 {
-	if (sensor_idx == 0)
-		rss_strlcpy(buf, type, len);
-	else
-		snprintf(buf, len, "s%d_%s", sensor_idx, type);
+	return sensor_idx * RVD_FS_PER_SENSOR; /* sensor 0→0, sensor 1→3, sensor 2→6 */
+}
+
+/*
+ * Ring name an extra stream may take: short, [a-z0-9_], and not one that
+ * a base stream, a JPEG channel, audio or another sensor's prefix uses.
+ */
+static bool extra_ring_name_ok(const rvd_state_t *st, const char *name, int upto)
+{
+	size_t n = strlen(name);
+	if (n == 0 || n >= sizeof(((rvd_stream_t *)0)->ring_type))
+		return false;
+	for (size_t i = 0; i < n; i++)
+		if (!islower((unsigned char)name[i]) && !isdigit((unsigned char)name[i]) &&
+		    name[i] != '_')
+			return false;
+	if (strcmp(name, "main") == 0 || strcmp(name, "sub") == 0 ||
+	    strncmp(name, "jpeg", 4) == 0 || strncmp(name, "audio", 5) == 0 ||
+	    (name[0] == 's' && isdigit((unsigned char)name[1])))
+		return false;
+	for (int i = 0; i < upto; i++)
+		if (st->streams[i].is_extra && strcmp(st->streams[i].ring_type, name) == 0)
+			return false;
+	return true;
+}
+
+int rvd_sensor_main(const rvd_state_t *st, int sensor_idx)
+{
+	for (int i = 0; i < st->stream_count; i++) {
+		const rvd_stream_t *s = &st->streams[i];
+		if (!s->is_jpeg && !s->is_extra && s->sensor_idx == sensor_idx &&
+		    s->fs_chn == fs_base_channel(sensor_idx))
+			return i;
+	}
+	return -1;
 }
 
 /*
@@ -609,69 +929,6 @@ static int clamp_ring_slots(int slots, const char *key)
 	return pow2;
 }
 
-/* OSD pool sizing callback — estimates per-element region bytes */
-struct osd_pool_ctx {
-	rss_config_t *cfg;
-	int font_size;
-	int main_w;
-	int main_h;
-	int sub_w;
-	int sub_h;
-	bool has_sub;
-	uint32_t total;
-};
-
-static void osd_pool_cb(const char *section, void *ud)
-{
-	struct osd_pool_ctx *c = ud;
-	const char *dot = strchr(section, '.');
-	if (!dot)
-		return;
-	const char *type = rss_config_get_str(c->cfg, section, "type", "text");
-	int efs = rss_config_get_int(c->cfg, section, "font_size", 0);
-	if (efs <= 0)
-		efs = c->font_size;
-	uint32_t adv = (uint32_t)(efs * 10 / 24);
-	if (adv < 10)
-		adv = 10;
-	uint32_t eh = (uint32_t)(efs * 36 / 24);
-	if (eh < 36)
-		eh = 36;
-
-	if (strcmp(type, "text") == 0) {
-		int mc = rss_config_get_int(c->cfg, section, "max_chars", 20);
-		uint32_t ew = mc * adv;
-		c->total += ew * eh * 4;
-		if (c->has_sub && c->main_w > 0 && c->main_h > 0) {
-			uint32_t sew = ew * c->sub_w / c->main_w;
-			uint32_t seh = eh * c->sub_h / c->main_h;
-			if (seh < 16)
-				seh = 16;
-			c->total += sew * seh * 4;
-		}
-	} else if (strcmp(type, "image") == 0) {
-		int iw = rss_config_get_int(c->cfg, section, "width", 100);
-		int ih = rss_config_get_int(c->cfg, section, "height", 30);
-		c->total += (uint32_t)(iw * ih * 4);
-		if (c->has_sub)
-			c->total += (uint32_t)(iw * ih * 4);
-	} else if (strcmp(type, "receipt") == 0) {
-		int ml = rss_config_get_int(c->cfg, section, "max_lines", 20);
-		int mll = rss_config_get_int(c->cfg, section, "max_line_length", 80);
-		uint32_t rw = mll * adv;
-		uint32_t rh = ml * eh;
-		c->total += rw * rh * 4;
-		if (c->has_sub && c->main_w > 0 && c->main_h > 0) {
-			uint32_t srw = rw * c->sub_w / c->main_w;
-			uint32_t srh = rh * c->sub_h / c->main_h;
-			c->total += srw * srh * 4;
-		}
-	} else if (strcmp(type, "overlay") == 0) {
-		if (c->has_sub)
-			c->total += (uint32_t)(c->sub_w * c->sub_h * 4);
-	}
-}
-
 int rvd_pipeline_init(rvd_state_t *st)
 {
 	rss_config_t *cfg = st->cfg;
@@ -703,6 +960,11 @@ int rvd_pipeline_init(rvd_state_t *st)
 
 	/* ── 1. Create HAL ── */
 	const char *backend = rss_config_get_str(cfg, "system", "video_backend", "imp");
+#ifdef PLATFORM_NA51055
+	/* "imp" is the shipped config's word for the native backend. */
+	if (strcasecmp(backend, "imp") == 0)
+		backend = "novatek";
+#endif
 	st->hal_ctx = rss_hal_create_backend(backend);
 	if (!st->hal_ctx) {
 		if (strcasecmp(backend, "imp") != 0)
@@ -717,6 +979,10 @@ int rvd_pipeline_init(rvd_state_t *st)
 	st->hal_caps = st->ops->get_caps ? st->ops->get_caps(st->hal_ctx) : NULL;
 	if (strcasecmp(backend, "v4l2") == 0)
 		return rvd_pipeline_init_v4l2(st);
+#ifdef PLATFORM_NA51055
+	if (strcasecmp(backend, "novatek") == 0)
+		return rvd_pipeline_init_novatek(st);
+#endif
 
 	/* ── 2. Sensor config ── */
 	rss_multi_sensor_config_t multi_cfg = {0};
@@ -809,28 +1075,7 @@ int rvd_pipeline_init(rvd_state_t *st)
 	 * init from the sensor; the values stored by these reads are
 	 * display-only and never become configuration. */
 	{
-		int font_size = rss_config_get_int(cfg, "osd", "font_size", 24);
-		if (font_size < 10)
-			font_size = 10;
-		int main_w = rss_config_get_int(cfg, "stream0", "width", 2560);
-		int main_h = rss_config_get_int(cfg, "stream0", "height", 1440);
-		int sub_w = rss_config_get_int(cfg, "stream1", "width", 640);
-		int sub_h = rss_config_get_int(cfg, "stream1", "height", 360);
-		bool has_sub = rss_config_get_bool(cfg, "stream1", "enabled", true);
-
-		uint32_t osd_pool = 0;
-		struct osd_pool_ctx pctx = {
-			.cfg = cfg,
-			.font_size = font_size,
-			.main_w = main_w,
-			.main_h = main_h,
-			.sub_w = sub_w,
-			.sub_h = sub_h,
-			.has_sub = has_sub,
-			.total = 0,
-		};
-		rss_config_foreach_section(cfg, "osd.", osd_pool_cb, &pctx);
-		osd_pool = pctx.total;
+		uint32_t osd_pool = rvd_osd_pool_bytes(cfg);
 
 		/* Privacy cover regions (no bitmap, just color — negligible) */
 		/* 25% headroom for SDK alignment + metadata */
@@ -841,7 +1086,7 @@ int rvd_pipeline_init(rvd_state_t *st)
 			osd_pool = 448 * 1024;
 		osd_pool = (osd_pool + 0xFFFFu) & ~0xFFFFu;
 		RSS_HAL_CALL(st->ops, osd_set_pool_size, st->hal_ctx, osd_pool);
-		RSS_DEBUG("osd pool: %u KB (font_size=%d)", osd_pool / 1024, font_size);
+		RSS_DEBUG("osd pool: %u KB", osd_pool / 1024);
 	}
 
 	/* ── 4. Init HAL (brings up ISP + sensor(s)) ── */
@@ -1083,6 +1328,7 @@ int rvd_pipeline_init(rvd_state_t *st)
 		st->streams[si].chn = enc_grp_counter++;
 		st->streams[si].sensor_idx = s;
 		rss_strlcpy(st->streams[si].cfg_sect, main_sect, sizeof(st->streams[si].cfg_sect));
+		rss_strlcpy(st->streams[si].ring_type, "main", sizeof(st->streams[si].ring_type));
 		st->stream_count++;
 
 		RSS_DEBUG("sensor%d main: fs_chn=%d enc_grp=%d %ux%u", s, st->streams[si].fs_chn,
@@ -1099,6 +1345,8 @@ int rvd_pipeline_init(rvd_state_t *st)
 			st->streams[si].fs_chn = fs_base + 1;
 			st->streams[si].chn = enc_grp_counter++;
 			st->streams[si].sensor_idx = s;
+			rss_strlcpy(st->streams[si].ring_type, "sub",
+				    sizeof(st->streams[si].ring_type));
 			rss_strlcpy(st->streams[si].cfg_sect, sub_sect,
 				    sizeof(st->streams[si].cfg_sect));
 			st->stream_count++;
@@ -1108,6 +1356,8 @@ int rvd_pipeline_init(rvd_state_t *st)
 				  st->streams[si].enc_cfg.width, st->streams[si].enc_cfg.height);
 		}
 	}
+
+	apply_isp_direct_mode(st, cfg);
 
 	/* IVDC encoder group reorder: SDK requires IVDC channels in
 	 * groups 0..N-1. Reassign groups so IVDC mains come first. */
@@ -1143,12 +1393,18 @@ int rvd_pipeline_init(rvd_state_t *st)
 		int def_quality = rss_config_get_int(cfg, "jpeg", "quality", 75);
 		int def_fps = rss_config_get_int(cfg, "jpeg", "fps", 1);
 		int video_count = st->stream_count;
+		int sensor_slots[RVD_MAX_SENSORS] = {0};
 
 		for (int v = 0; v < video_count && st->jpeg_count < RVD_MAX_JPEG; v++) {
-			/* IVDC streams: JPEG+IVDC registration fails on T23 dual-sensor
-			 * (SDK rejects second IVDC channel in same group). Skip JPEG
-			 * but keep index for consistent ring naming. */
-			if (st->streams[v].enc_cfg.ivdc) {
+			int sensor = st->streams[v].sensor_idx;
+			/* An IVDC main's snapshot shares its group and is IVDC too, as
+			 * in the vendor T32 sample. On T23 dual-sensor the SDK rejects
+			 * that second IVDC channel, so where the driver's direct mode
+			 * is unknown the snapshot is skipped, keeping the index for
+			 * consistent ring naming. */
+			if (st->streams[v].enc_cfg.ivdc && st->direct_sensors <= 0) {
+				st->jpeg_sensor[st->jpeg_count] = sensor;
+				st->jpeg_local[st->jpeg_count] = sensor_slots[sensor]++;
 				st->jpeg_count++;
 				continue;
 			}
@@ -1176,6 +1432,7 @@ int rvd_pipeline_init(rvd_state_t *st)
 				.fps_den = 1,
 				.bitrate = 0,
 			};
+			st->streams[ji].enc_cfg.ivdc = st->streams[v].enc_cfg.ivdc;
 			st->streams[ji].fs_cfg = st->streams[v].fs_cfg;
 			st->streams[ji].fs_chn = st->streams[v].fs_chn;
 			st->streams[ji].chn = jpeg_chn;
@@ -1193,6 +1450,8 @@ int rvd_pipeline_init(rvd_state_t *st)
 			st->streams[ji].jpeg_idle = rss_config_get_bool(cfg, "jpeg", "idle", true);
 			st->streams[ji].enc_cfg.init_qp = quality;
 			st->jpeg_streams[st->jpeg_count] = ji;
+			st->jpeg_sensor[st->jpeg_count] = sensor;
+			st->jpeg_local[st->jpeg_count] = sensor_slots[sensor]++;
 			st->stream_count = ji + 1;
 			st->jpeg_count++;
 
@@ -1200,6 +1459,94 @@ int rvd_pipeline_init(rvd_state_t *st)
 				 st->jpeg_count - 1, sect, st->streams[ji].sensor_idx,
 				 st->streams[ji].enc_cfg.width, st->streams[ji].enc_cfg.height, fps,
 				 quality, jpeg_chn);
+		}
+	}
+
+	/* Extra video streams (optional): one per spare framesource slot of
+	 * each sensor, [streamN] (N >= 2; sensorS_streamN for sensor S > 0).
+	 * Each needs its own framesource channel and encoder channel and
+	 * costs rmem for both, so which of them fit is up to the SoC and the
+	 * rmem size: they are attached after every base channel holds its
+	 * buffers (rvd_extra_attach), and one that doesn't fit is dropped.
+	 * Appended after the JPEG channels so every base stream index stays
+	 * where it was. Each publishes its own ring ("ring" key, default
+	 * "streamN"). On demand by default: the encoder runs only while a
+	 * consumer holds the ring, as the JPEG channels do. Off unless
+	 * enabled. */
+	st->extra_count = 0;
+	{
+		int extra_chn = jpeg_chn_base + st->jpeg_count;
+		int osd_groups = (caps && caps->max_osd_groups > 0) ? caps->max_osd_groups : 0;
+
+		for (int s = 0; s < st->sensor_count; s++) {
+			int mi = rvd_sensor_main(st, s);
+			if (mi < 0)
+				continue;
+			for (int local = 2; local < RVD_FS_PER_SENSOR; local++) {
+				char sect[32], defring[16];
+				if (s == 0)
+					snprintf(sect, sizeof(sect), "stream%d", local);
+				else
+					snprintf(sect, sizeof(sect), "sensor%d_stream%d", s, local);
+				if (!rss_config_get_bool(cfg, sect, "enabled", false))
+					continue;
+				if (st->stream_count >= RVD_MAX_STREAMS ||
+				    st->extra_count >= RVD_MAX_EXTRA) {
+					RSS_WARN("[%s]: no stream slot left, skipped", sect);
+					continue;
+				}
+
+				int xi = st->stream_count;
+				rvd_stream_t *x = &st->streams[xi];
+				const rvd_stream_t *m = &st->streams[mi];
+
+				/* Default: main's aspect at up to 1280 wide, and main's
+				 * rate, not the sensor's (a 30 fps sensor with main at
+				 * 25 would otherwise give 30). */
+				int mw = (int)m->enc_cfg.width, mh = (int)m->enc_cfg.height;
+				int xw = mw > 1280 ? 1280 : mw;
+				int xh = (mw > 0) ? (int)((int64_t)mh * xw / mw) & ~1 : mh;
+				int xfps = m->enc_cfg.fps_num > 0 ? (int)m->enc_cfg.fps_num
+								  : sensor_fps;
+				load_stream_config(cfg, sect, x, xw, xh, xfps, 1500000);
+				x->fs_chn = fs_base_channel(s) + local;
+				x->chn = extra_chn++;
+				x->sensor_idx = s;
+				x->is_extra = true;
+				x->extra_slot = st->extra_count;
+				x->on_demand = rss_config_get_bool(cfg, sect, "on_demand", true);
+				/* A viewer that reconnects or reconfigures comes back
+				 * within seconds; keeping the encoder warm that long
+				 * spares it a stop/start and a fresh IDR wait. */
+				int linger = rss_config_get_int(cfg, sect, "linger", 5);
+				x->linger_ms = linger > 0 ? (uint32_t)linger * 1000u : 0;
+				/* An OSD needs a group of its own. Past the SoC's last
+				 * one, creating it fails (T41: 4 groups), so extras go
+				 * without unless asked and a group is there. */
+				x->no_osd = !rss_config_get_bool(cfg, sect, "osd_enabled", false) ||
+					    x->chn >= osd_groups;
+				rss_strlcpy(x->cfg_sect, sect, sizeof(x->cfg_sect));
+
+				snprintf(defring, sizeof(defring), "stream%d", local);
+				const char *ring = rss_config_get_str(cfg, sect, "ring", defring);
+				if (!extra_ring_name_ok(st, ring, xi)) {
+					RSS_WARN("[%s] ring = %s is not usable (a-z, 0-9, _; not "
+						 "main, sub, jpeg*, audio*, sN*, or taken); using "
+						 "%s",
+						 sect, ring, defring);
+					ring = defring;
+				}
+				rss_strlcpy(x->ring_type, ring, sizeof(x->ring_type));
+				st->stream_count++;
+				st->extra_count++;
+
+				RSS_INFO("extra: [%s] sensor%d fs_chn=%d enc_grp=%d %ux%u -> ring "
+					 "%s%s%s",
+					 sect, s, x->fs_chn, x->chn, x->enc_cfg.width,
+					 x->enc_cfg.height, ring,
+					 x->on_demand ? " (on demand)" : "",
+					 x->no_osd ? " (no OSD)" : "");
+			}
 		}
 	}
 
@@ -1243,6 +1590,17 @@ int rvd_pipeline_init(rvd_state_t *st)
 		}
 	}
 
+	/* Hold the extra streams back. rvd_extra_attach() builds them once
+	 * every base channel has its encoder and framesource buffers: on the
+	 * T31 (rmem 29M) a 1080p extra stream created first left main's
+	 * framesource unable to enable. Built last, the extra is what fails. */
+	st->extra_base = st->stream_count - st->extra_count;
+	for (int k = 0; k < st->extra_count; k++) {
+		st->extra_saved[k] = st->streams[st->extra_base + k];
+		memset(&st->streams[st->extra_base + k], 0, sizeof(rvd_stream_t));
+	}
+	st->stream_count = st->extra_base;
+
 	/* ── 5. Create framesource channels ── */
 	/* JPEG shares framesource with its video stream — skip FS creation for it */
 	for (int i = 0; i < st->stream_count; i++) {
@@ -1275,6 +1633,24 @@ int rvd_pipeline_init(rvd_state_t *st)
 	if (st->use_isp_osd && (!caps || !caps->has_isp_osd)) {
 		RSS_WARN("isp_osd requested but not supported on this platform, using IPU OSD");
 		st->use_isp_osd = false;
+	}
+	/* The IPU OSD sits between framesource and encoder, which an IVDC
+	 * main bypasses, whether the driver or the config chose IVDC: IPU
+	 * regions on one panicked a T41's kernel as soon as they were drawn */
+	bool ivdc_main = false;
+	for (int i = 0; i < st->stream_count; i++)
+		if (!st->streams[i].is_jpeg && st->streams[i].enc_cfg.ivdc)
+			ivdc_main = true;
+	if (st->osd_enabled && !st->use_isp_osd && ivdc_main) {
+		if (caps && caps->has_isp_osd) {
+			if (rss_config_get_str(cfg, "osd", "isp_osd", NULL))
+				RSS_WARN("isp_osd = false, but an IVDC main has no IPU OSD; "
+					 "using the ISP OSD on the mains");
+			st->use_isp_osd = true;
+		} else {
+			RSS_WARN("an IVDC main has no IPU OSD and this platform has no ISP OSD; "
+				 "the main stream shows no OSD");
+		}
 	}
 	if (st->osd_enabled && st->use_isp_osd) {
 		RSS_HAL_CALL(st->ops, isp_osd_set_pool_size, st->hal_ctx, 512 * 1024);
@@ -1454,10 +1830,9 @@ int rvd_stream_init(rvd_state_t *st, int idx)
 
 			/* SHM injection path: create named SHM and inject */
 			if (st->refmode_shm) {
-				int local_chn = s->fs_chn - fs_base_channel(s->sensor_idx);
 				char shm_name[64];
-				get_ring_name(s->sensor_idx, local_chn == 0 ? "main" : "sub",
-					      shm_name, sizeof(shm_name));
+				rvd_ring_name(s->sensor_idx, s->ring_type, shm_name,
+					      sizeof(shm_name));
 				char full_shm[128];
 				snprintf(full_shm, sizeof(full_shm), "/rss_enc_%s", shm_name);
 
@@ -1542,7 +1917,8 @@ int rvd_stream_init(rvd_state_t *st, int idx)
 	}
 
 	/* ── OSD group + regions (IPU only, non-JPEG) ── */
-	if (st->osd_enabled && !s->is_jpeg && (!st->use_isp_osd || s->fs_chn % 3 != 0)) {
+	if (st->osd_enabled && !s->is_jpeg && !s->no_osd &&
+	    (!st->use_isp_osd || s->fs_chn % RVD_FS_PER_SENSOR != 0)) {
 		ret = RSS_HAL_CALL(st->ops, osd_create_group, st->hal_ctx, s->chn);
 		if (ret != RSS_OK)
 			RSS_WARN("osd_create_group(%d) failed: %d (non-fatal)", s->chn, ret);
@@ -1552,7 +1928,7 @@ int rvd_stream_init(rvd_state_t *st, int idx)
 		pthread_mutex_unlock(&st->osd_lock);
 
 		RSS_HAL_CALL(st->ops, osd_start, st->hal_ctx, s->chn);
-	} else if (st->osd_enabled && !s->is_jpeg && st->use_isp_osd) {
+	} else if (st->osd_enabled && !s->is_jpeg && !s->no_osd && st->use_isp_osd) {
 		/* ISP OSD: regions only, no group/start */
 		pthread_mutex_lock(&st->osd_lock);
 		rvd_osd_init_stream(st, idx);
@@ -1567,7 +1943,8 @@ int rvd_stream_init(rvd_state_t *st, int idx)
 		chain[chain_len++] = (rss_cell_t){RSS_DEV_FS, s->fs_chn, 0};
 		if (s->fs_chn == st->ivs_fs_chn && st->ivs_active)
 			chain[chain_len++] = (rss_cell_t){RSS_DEV_IVS, st->ivs_grp, 0};
-		if (st->osd_enabled && (!st->use_isp_osd || s->fs_chn % 3 != 0))
+		if (st->osd_enabled && !s->no_osd &&
+		    (!st->use_isp_osd || s->fs_chn % RVD_FS_PER_SENSOR != 0))
 			chain[chain_len++] = (rss_cell_t){RSS_DEV_OSD, s->chn, 0};
 		chain[chain_len++] = (rss_cell_t){RSS_DEV_ENC, s->chn, 0};
 
@@ -1602,7 +1979,7 @@ create_ring:
 		RSS_DEBUG("stream%d ring: reused", idx);
 	} else {
 		int local = s->fs_chn - fs_base_channel(s->sensor_idx);
-		bool is_main = (local == 0);
+		bool is_main = (local != 1); /* extra streams size like main */
 		char ring_name[24];
 
 		if (s->is_jpeg) {
@@ -1614,22 +1991,14 @@ create_ring:
 					break;
 				}
 			}
-			char base[16];
-			snprintf(base, sizeof(base), "jpeg%d", jpeg_idx);
-			get_ring_name(s->sensor_idx, base, ring_name, sizeof(ring_name));
+			rvd_jpeg_ring_name(st, jpeg_idx, ring_name, sizeof(ring_name));
 
 			uint32_t w = s->enc_cfg.width;
 			uint32_t h = s->enc_cfg.height;
 			uint32_t q = (uint32_t)s->enc_cfg.init_qp;
 			uint32_t fps = s->enc_cfg.fps_num;
-			uint32_t divisor = (q >= 90) ? 6 : (q >= 70) ? 16 : 24;
-			uint32_t slots = (fps >= 9) ? 16 : (fps >= 3) ? 8 : 4;
-			uint32_t jpeg_max = w * h / divisor;
-			if (jpeg_max < 16384)
-				jpeg_max = 16384;
-			uint32_t data = jpeg_max * slots;
-			if (data > 4 * 1024 * 1024)
-				data = 4 * 1024 * 1024;
+			uint32_t slots = rvd_jpeg_ring_slots(fps);
+			uint32_t data = rvd_jpeg_ring_data(w, h, q, fps);
 
 			s->ring = rss_ring_create(ring_name, slots, data);
 			if (s->ring)
@@ -1637,10 +2006,12 @@ create_ring:
 					s->ring, RVD_JPEG_STREAM_ID_BASE + jpeg_idx, RSS_CODEC_JPEG,
 					w, h, fps, s->enc_cfg.fps_den, 0, 0);
 		} else {
-			const char *type = is_main ? "main" : "sub";
-			get_ring_name(s->sensor_idx, type, ring_name, sizeof(ring_name));
+			const char *type = s->ring_type;
+			rvd_ring_name(s->sensor_idx, type, ring_name, sizeof(ring_name));
 
-			const char *slots_key = is_main ? "main_slots" : "sub_slots";
+			char slots_key[24], mb_key[24];
+			snprintf(slots_key, sizeof(slots_key), "%s_slots", type);
+			snprintf(mb_key, sizeof(mb_key), "%s_data_mb", type);
 			int slots_cfg = rss_config_get_int(cfg, "ring", slots_key, 32);
 			/*
 			 * rss_ring_create takes only a power-of-two slot count, and
@@ -1651,8 +2022,7 @@ create_ring:
 			 * down keeps the footprint at or under what was asked for.
 			 */
 			slots_cfg = clamp_ring_slots(slots_cfg, slots_key);
-			int mb_cfg = rss_config_get_int(
-				cfg, "ring", is_main ? "main_data_mb" : "sub_data_mb", 0);
+			int mb_cfg = rss_config_get_int(cfg, "ring", mb_key, 0);
 			uint32_t min_data = is_main ? (256 * 1024) : (128 * 1024);
 			uint32_t max_data = is_main ? (8 * 1024 * 1024) : (4 * 1024 * 1024);
 			uint32_t min_frame = is_main ? 8192 : 4096;
@@ -1744,11 +2114,11 @@ fail_ring:
 		return ret;
 	}
 fail_bind:
-	if (st->osd_enabled && !s->is_jpeg) {
+	if (st->osd_enabled && !s->is_jpeg && !s->no_osd) {
 		pthread_mutex_lock(&st->osd_lock);
 		rvd_osd_deinit_stream(st, idx);
 		pthread_mutex_unlock(&st->osd_lock);
-		if (!st->use_isp_osd || s->fs_chn % 3 != 0) {
+		if (!st->use_isp_osd || s->fs_chn % RVD_FS_PER_SENSOR != 0) {
 			RSS_HAL_CALL(st->ops, osd_stop, st->hal_ctx, s->chn);
 			RSS_HAL_CALL(st->ops, osd_destroy_group, st->hal_ctx, s->chn);
 		}
@@ -1795,6 +2165,13 @@ void rvd_stream_deinit(rvd_state_t *st, int idx)
 	if (!s->ring)
 		return;
 	if (st->hal_caps && !st->hal_caps->has_framesource) {
+		/* The OSD thread discovers ROD's regions on graphless streams
+		 * too; release them before the channel goes. */
+		if (st->osd_enabled && !s->is_jpeg) {
+			pthread_mutex_lock(&st->osd_lock);
+			rvd_osd_deinit_stream(st, idx);
+			pthread_mutex_unlock(&st->osd_lock);
+		}
 		RSS_HAL_CALL(st->ops, enc_destroy_channel, st->hal_ctx, s->chn);
 		RSS_DEBUG("stream%d backend deinit complete", idx);
 		return;
@@ -1810,14 +2187,15 @@ void rvd_stream_deinit(rvd_state_t *st, int idx)
 	}
 
 	/* OSD region teardown (under lock — OSD thread may be running) */
-	if (st->osd_enabled && !s->is_jpeg) {
+	if (st->osd_enabled && !s->is_jpeg && !s->no_osd) {
 		pthread_mutex_lock(&st->osd_lock);
 		rvd_osd_deinit_stream(st, idx);
 		pthread_mutex_unlock(&st->osd_lock);
 	}
 
 	/* OSD group teardown (IPU only, non-JPEG) */
-	if (st->osd_enabled && !s->is_jpeg && (!st->use_isp_osd || s->fs_chn % 3 != 0)) {
+	if (st->osd_enabled && !s->is_jpeg && !s->no_osd &&
+	    (!st->use_isp_osd || s->fs_chn % RVD_FS_PER_SENSOR != 0)) {
 		RSS_HAL_CALL(st->ops, osd_stop, st->hal_ctx, s->chn);
 		RSS_HAL_CALL(st->ops, osd_destroy_group, st->hal_ctx, s->chn);
 	}
@@ -1834,10 +2212,8 @@ void rvd_stream_deinit(rvd_state_t *st, int idx)
 		st->enc_shm_addr[idx] = NULL;
 		st->enc_shm_size[idx] = 0;
 
-		int local_chn = s->fs_chn - fs_base_channel(s->sensor_idx);
 		char shm_name[64], full_shm[128];
-		get_ring_name(s->sensor_idx, local_chn == 0 ? "main" : "sub", shm_name,
-			      sizeof(shm_name));
+		rvd_ring_name(s->sensor_idx, s->ring_type, shm_name, sizeof(shm_name));
 		snprintf(full_shm, sizeof(full_shm), "/rss_enc_%s", shm_name);
 		shm_unlink(full_shm);
 	}
@@ -1859,6 +2235,16 @@ int rvd_stream_start(rvd_state_t *st, int idx)
 	 * encoder here — the encoder thread handles start/stop based on
 	 * ring consumer count. */
 	if (s->is_jpeg && s->jpeg_idle) {
+		s->enabled = false;
+	} else if (s->on_demand) {
+		/* On-demand video owns its framesource: enable that now, leave
+		 * the encoder to the demand loop in the encoder thread. Enabling
+		 * allocates its buffers, so this is where a short rmem shows. */
+		int fret = RSS_HAL_CALL(st->ops, fs_enable_channel, st->hal_ctx, s->fs_chn);
+		if (fret != RSS_OK && fret != RSS_ERR_NOTSUP) {
+			RSS_ERROR("stream%d: framesource enable failed: %d", idx, fret);
+			return fret;
+		}
 		s->enabled = false;
 	} else {
 		if (!s->is_jpeg)
@@ -1896,8 +2282,118 @@ int rvd_stream_start(rvd_state_t *st, int idx)
 		 s->is_jpeg			      ? "JPEG"
 		 : s->enc_cfg.codec == RSS_CODEC_H265 ? "H.265"
 						      : "H.264",
-		 s->enc_cfg.fps_num, (s->is_jpeg && s->jpeg_idle) ? "(on-demand)" : "");
+		 s->enc_cfg.fps_num,
+		 ((s->is_jpeg && s->jpeg_idle) || s->on_demand) ? "(on-demand)" : "");
 	return RSS_OK;
+}
+
+int rvd_extra_index(const rvd_state_t *st, int slot)
+{
+	for (int i = st->extra_base; i < st->stream_count; i++)
+		if (st->streams[i].is_extra && st->streams[i].extra_slot == slot)
+			return i;
+	return -1;
+}
+
+/* A base stream's ring outlives its encoder restarts, but an extra stream's
+ * slot is cleared when it comes down, so its ring goes with it (the next
+ * attach creates a new one, as after a producer restart). */
+static void extra_drop_ring(rvd_stream_t *s)
+{
+	if (s->ring) {
+		rss_ring_destroy(s->ring);
+		s->ring = NULL;
+	}
+}
+
+/* Build extra_saved[slot] at the tail of streams[]. On any failure the
+ * stream is torn down again and the camera runs without it. */
+static int extra_attach_one(rvd_state_t *st, int slot)
+{
+	if (st->stream_count >= RVD_MAX_STREAMS)
+		return RSS_ERR;
+
+	int idx = st->stream_count;
+	rvd_stream_t *s = &st->streams[idx];
+	*s = st->extra_saved[slot];
+
+	int ret = RSS_HAL_CALL(st->ops, fs_create_channel, st->hal_ctx, s->fs_chn, &s->fs_cfg);
+	if (ret != RSS_OK) {
+		RSS_WARN("extra [%s]: fs_create_channel(%d) failed: %d -- running without it",
+			 s->cfg_sect, s->fs_chn, ret);
+		memset(s, 0, sizeof(*s));
+		return ret;
+	}
+	RSS_HAL_CALL(st->ops, fs_set_fifo, st->hal_ctx, s->fs_chn, 0);
+	RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, s->fs_chn, 0);
+
+	/* Without an OSD cover, privacy stops the encoder (encoder thread):
+	 * take the sensor main's state before that thread can run. */
+	int m = rvd_sensor_main(st, s->sensor_idx);
+	st->privacy_handles[idx] = -1;
+	__atomic_store_n(&st->privacy[idx],
+			 m >= 0 ? __atomic_load_n(&st->privacy[m], __ATOMIC_RELAXED) : false,
+			 __ATOMIC_RELAXED);
+
+	ret = rvd_stream_init(st, idx);
+	if (ret == RSS_OK) {
+		ret = rvd_stream_start(st, idx);
+		if (ret != RSS_OK) {
+			rvd_stream_deinit(st, idx);
+			extra_drop_ring(s);
+		}
+	}
+	if (ret != RSS_OK) {
+		RSS_WARN("extra [%s]: %ux%u doesn't fit (%d) -- running without it", s->cfg_sect,
+			 s->enc_cfg.width, s->enc_cfg.height, ret);
+		RSS_HAL_CALL(st->ops, fs_destroy_channel, st->hal_ctx, s->fs_chn);
+		memset(s, 0, sizeof(*s));
+		return ret;
+	}
+
+	/* The OSD thread walks streams[] up to stream_count under osd_lock:
+	 * publishing the slot is what hands it over, so do it under the lock. */
+	pthread_mutex_lock(&st->osd_lock);
+	st->stream_count = idx + 1;
+	pthread_mutex_unlock(&st->osd_lock);
+	RSS_INFO("extra [%s]: attached as stream%d (%ux%u, enc chn %d, ring %s)", s->cfg_sect, idx,
+		 s->enc_cfg.width, s->enc_cfg.height, s->chn, s->ring_type);
+	return RSS_OK;
+}
+
+int rvd_extra_attach(rvd_state_t *st)
+{
+	int attached = 0;
+	for (int k = 0; k < st->extra_count; k++) {
+		if (rvd_extra_index(st, k) >= 0 || extra_attach_one(st, k) == RSS_OK)
+			attached++;
+	}
+	return attached;
+}
+
+void rvd_extra_detach(rvd_state_t *st)
+{
+	while (st->stream_count > st->extra_base) {
+		int idx = st->stream_count - 1;
+		rvd_stream_t *s = &st->streams[idx];
+		if (!s->is_extra)
+			break;
+
+		rvd_stream_stop(st, idx);
+		/* Withdrawn under osd_lock: once this returns the OSD thread no
+		 * longer reads the slot, which the memset below then clears. */
+		pthread_mutex_lock(&st->osd_lock);
+		st->stream_count = idx;
+		pthread_mutex_unlock(&st->osd_lock);
+		rvd_stream_deinit(st, idx);
+		extra_drop_ring(s);
+		RSS_HAL_CALL(st->ops, fs_destroy_channel, st->hal_ctx, s->fs_chn);
+		/* keep runtime bitrate/fps/size changes for the next attach */
+		st->extra_saved[s->extra_slot].enc_cfg = s->enc_cfg;
+		st->extra_saved[s->extra_slot].fs_cfg = s->fs_cfg;
+		RSS_DEBUG("extra [%s]: detached", s->cfg_sect);
+		memset(s, 0, sizeof(*s));
+	}
 }
 
 void rvd_pipeline_deinit(rvd_state_t *st)

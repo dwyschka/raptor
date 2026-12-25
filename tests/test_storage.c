@@ -1,10 +1,17 @@
 #include "greatest.h"
 #include "../rmr/rmr_storage.h"
 
+#include <rss_common.h>
+
+#include <fcntl.h>
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <time.h>
+#include <utime.h>
 #include <unistd.h>
 
 static bool same_dev_as_root(const char *path)
@@ -161,6 +168,1023 @@ TEST storage_refuses_rootfs_autocreate(void)
 	PASS();
 }
 
+/* 2026-11-22 16:59:00 local time, as the daemon would stamp it */
+static int64_t local_rt_us(int h, int m, int sec, int day)
+{
+	struct tm tm = {.tm_year = 126,
+			.tm_mon = 10,
+			.tm_mday = day,
+			.tm_hour = h,
+			.tm_min = m,
+			.tm_sec = sec,
+			.tm_isdst = -1};
+	return (int64_t)mktime(&tm) * 1000000LL;
+}
+
+TEST storage_open_file_suffix(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	int64_t rt = local_rt_us(16, 59, 0, 22);
+	char front[256], rear[256], want[300];
+	int fd = rmr_storage_open_file(st, rt, NULL, front, sizeof(front));
+	ASSERT(fd >= 0);
+	close(fd);
+	fd = rmr_storage_open_file(st, rt, "R", rear, sizeof(rear));
+	ASSERT(fd >= 0);
+	close(fd);
+	snprintf(want, sizeof(want), "%s/2026-11-22/16-59-00.mp4", dir);
+	ASSERT_STR_EQ(want, front);
+	snprintf(want, sizeof(want), "%s/2026-11-22/16-59-00_R.mp4", dir);
+	ASSERT_STR_EQ(want, rear);
+	ASSERT_EQ(0, access(front, F_OK));
+	ASSERT_EQ(0, access(rear, F_OK));
+
+	unlink(front);
+	unlink(rear);
+	*strrchr(front, '/') = '\0';
+	rmdir(front);
+	rmr_storage_destroy(st);
+	rmdir(dir);
+	PASS();
+}
+
+/* A resume in the same second must not truncate the file it follows */
+TEST storage_open_file_never_truncates(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	int64_t rt = local_rt_us(16, 59, 0, 22);
+	char first[256], second[256], want[300];
+	int fd1 = rmr_storage_open_file(st, rt, NULL, first, sizeof(first));
+	ASSERT(fd1 >= 0);
+	ASSERT_EQ(4, write(fd1, "moov", 4));
+	int fd2 = rmr_storage_open_file(st, rt, NULL, second, sizeof(second));
+	ASSERT(fd2 >= 0);
+	snprintf(want, sizeof(want), "%s/2026-11-22/16-59-00.1.mp4", dir);
+	ASSERT_STR_EQ(want, second);
+	struct stat sb;
+	ASSERT_EQ(0, stat(first, &sb));
+	ASSERT_EQ(4, (int)sb.st_size);
+
+	close(fd1);
+	close(fd2);
+	char cmd[600];
+	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+	if (system(cmd) != 0)
+		FAIL();
+	rmr_storage_destroy(st);
+	PASS();
+}
+
+TEST storage_name_stamp_pairs_tracks(void)
+{
+	rmr_name_stamp_t s = {0};
+	uint32_t front = 0, rear = 0;
+	/* front opens at :00.1 for the period ending 17:00, rear a frame later */
+	ASSERT_EQ(100, rmr_name_stamp_take(&s, &front, 1000, 100, 5000));
+	ASSERT_EQ(100, rmr_name_stamp_take(&s, &rear, 1040, 140, 5000));
+	/* the next period: whichever track rotates first names the pair */
+	ASSERT_EQ(5010, rmr_name_stamp_take(&s, &rear, 5010, 5010, 9000));
+	ASSERT_EQ(5010, rmr_name_stamp_take(&s, &front, 5300, 5300, 9000));
+	PASS();
+}
+
+TEST storage_name_stamp_never_reuses_own(void)
+{
+	rmr_name_stamp_t s = {0};
+	uint32_t front = 0, rear = 0;
+	ASSERT_EQ(100, rmr_name_stamp_take(&s, &front, 100, 100, 5000));
+	/* pause/resume in the same period: a fresh name, never the file
+	 * just closed (that open truncates) */
+	ASSERT_EQ(900, rmr_name_stamp_take(&s, &front, 900, 900, 5000));
+	/* the rear, never opened under the first stamp, pairs the new one */
+	ASSERT_EQ(900, rmr_name_stamp_take(&s, &rear, 950, 950, 5000));
+	/* past its period a stamp is not shared */
+	uint32_t late = 0;
+	ASSERT_EQ(6000, rmr_name_stamp_take(&s, &late, 6000, 6000, 9000));
+	PASS();
+}
+
+/* age_s: how long ago it was last written */
+static void make_file_aged(const char *dir, const char *day, const char *name, off_t size,
+			   int age_s)
+{
+	char path[512];
+	snprintf(path, sizeof(path), "%s/%s", dir, day);
+	mkdir(path, 0755);
+	snprintf(path, sizeof(path), "%s/%s/%s", dir, day, name);
+	FILE *f = fopen(path, "w");
+	if (f) {
+		if (ftruncate(fileno(f), size) != 0)
+			fputc(0, f);
+		fclose(f);
+	}
+	struct utimbuf ut = {.actime = time(NULL) - age_s, .modtime = time(NULL) - age_s};
+	utime(path, &ut);
+}
+
+static void make_file(const char *dir, const char *day, const char *name, off_t size)
+{
+	make_file_aged(dir, day, name, size, 3600);
+}
+
+static bool file_exists(const char *dir, const char *day, const char *name)
+{
+	char path[512];
+	snprintf(path, sizeof(path), "%s/%s/%s", dir, day, name);
+	return access(path, F_OK) == 0;
+}
+
+TEST storage_enforce_deletes_pairs_together(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_mb = 3};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	const off_t mb = 1024 * 1024;
+	make_file(dir, "2026-11-21", "23-59-00.mp4", mb);
+	make_file(dir, "2026-11-21", "23-59-00_R.mp4", mb);
+	make_file(dir, "2026-11-22", "00-00-00.mp4", mb);
+	make_file(dir, "2026-11-22", "00-00-00_R.mp4", mb / 2);
+
+	ASSERT_EQ(2, rmr_storage_enforce_limit(st));
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-59-00_R.mp4"));
+	ASSERT(file_exists(dir, "2026-11-22", "00-00-00.mp4"));
+	ASSERT(file_exists(dir, "2026-11-22", "00-00-00_R.mp4"));
+	/* under the quota now: nothing more goes */
+	ASSERT_EQ(0, rmr_storage_enforce_limit(st));
+
+	char path[512];
+	snprintf(path, sizeof(path), "%s/2026-11-22/00-00-00.mp4", dir);
+	unlink(path);
+	snprintf(path, sizeof(path), "%s/2026-11-22/00-00-00_R.mp4", dir);
+	unlink(path);
+	snprintf(path, sizeof(path), "%s/2026-11-22", dir);
+	rmdir(path);
+	rmr_storage_destroy(st);
+	rmdir(dir);
+	PASS();
+}
+
+static void rm_day(const char *dir, const char *day)
+{
+	char path[512];
+	snprintf(path, sizeof(path), "rm -rf '%s/%s'", dir, day);
+	if (system(path) != 0)
+		return;
+}
+
+TEST storage_enforce_keeps_open_segments(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_mb = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	const off_t mb = 1024 * 1024;
+	/* the clock stepped back: the open pair's name sorts before an old
+	 * one, and the old pair carries a future time */
+	make_file(dir, "2026-11-22", "09-00-00.mp4", mb);
+	make_file(dir, "2026-11-22", "09-00-00_R.mp4", mb);
+	make_file_aged(dir, "2026-11-22", "21-00-00.mp4", mb, -7200);
+	make_file_aged(dir, "2026-11-22", "21-00-00_R.mp4", mb, -7200);
+	make_file(dir, "clips", "keep.mp4", mb);
+	char path[512];
+	snprintf(path, sizeof(path), "%s/2026-11-22/09-00-00.mp4", dir);
+	int fd1 = open(path, O_RDONLY);
+	snprintf(path, sizeof(path), "%s/2026-11-22/09-00-00_R.mp4", dir);
+	int fd2 = open(path, O_RDONLY);
+	ASSERT(fd1 >= 0 && fd2 >= 0);
+
+	/* 3 MB over a 1 MB quota: the future-dated pair goes, the open one
+	 * and the clips stay */
+	ASSERT_EQ(2, rmr_storage_enforce_limit(st));
+	ASSERT(file_exists(dir, "2026-11-22", "09-00-00.mp4"));
+	ASSERT(file_exists(dir, "2026-11-22", "09-00-00_R.mp4"));
+	ASSERT_FALSE(file_exists(dir, "2026-11-22", "21-00-00.mp4"));
+	ASSERT(file_exists(dir, "clips", "keep.mp4"));
+	ASSERT_EQ(0, rmr_storage_enforce_limit(st));
+
+	close(fd1);
+	close(fd2);
+	rm_day(dir, "2026-11-22");
+	rm_day(dir, "clips");
+	rmr_storage_destroy(st);
+	rmdir(dir);
+	PASS();
+}
+
+TEST storage_enforce_min_free_oldest_first(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	/* more free space than any medium has: everything old must go,
+	 * oldest day first, and the recent file still stays */
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .min_free_mb = 1 << 30};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 4096);
+	make_file(dir, "2026-11-22", "00-00-00.mp4", 4096);
+	make_file(dir, "2026-11-22", "00-00-00_R.mp4", 4096);
+	make_file(dir, "2026-11-22", "00-01-00.mp4", 4096);
+	char held[512];
+	snprintf(held, sizeof(held), "%s/2026-11-22/00-01-00.mp4", dir);
+	int fd = open(held, O_RDONLY);
+	ASSERT(fd >= 0);
+
+	ASSERT_EQ(3, rmr_storage_enforce_limit(st));
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+	ASSERT_FALSE(file_exists(dir, "2026-11-22", "00-00-00_R.mp4"));
+	ASSERT(file_exists(dir, "2026-11-22", "00-01-00.mp4"));
+	char path[512];
+	snprintf(path, sizeof(path), "%s/2026-11-21", dir);
+	ASSERT_EQ(-1, access(path, F_OK)); /* emptied day removed */
+	close(fd);
+
+	rm_day(dir, "2026-11-22");
+	rmr_storage_destroy(st);
+	rmdir(dir);
+	PASS();
+}
+
+TEST storage_enforce_touches_only_our_names(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	/* a floor no medium can give: everything of ours goes, nothing else */
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .min_free_mb = 1 << 30};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	const off_t mb = 1024 * 1024;
+	make_file(dir, "2026-11-22", "10-00-00.mp4", mb);
+	make_file(dir, "2026-11-22", "10-00-00_R.mp4", mb);
+	make_file(dir, "2026-11-22", "10-01-00.1.mp4", mb);
+	/* a tag rmr_streams_parse() gives a third track when "s1" is taken */
+	make_file(dir, "2026-11-22", "10-01-00_s1_sub.mp4", mb);
+	make_file(dir, "2026-11-22", "holiday.mp4", mb);      /* not a name of ours */
+	make_file(dir, "2026-11-22", "10-02-00 (1).mp4", mb); /* nor this */
+	make_file(dir, "2026-11-22", "10-00-00.jpg", 40000);  /* nor this, beside a clip */
+	make_file(dir, "Movies-2026", "10-00-00.mp4", mb);    /* not a day folder */
+	make_file(dir, "2026-1x-22", "10-00-00.mp4", mb);     /* nor this */
+
+	ASSERT_EQ(4, rmr_storage_enforce_limit(st));
+	ASSERT_FALSE(file_exists(dir, "2026-11-22", "10-00-00.mp4"));
+	ASSERT_FALSE(file_exists(dir, "2026-11-22", "10-00-00_R.mp4"));
+	ASSERT_FALSE(file_exists(dir, "2026-11-22", "10-01-00.1.mp4"));
+	ASSERT_FALSE(file_exists(dir, "2026-11-22", "10-01-00_s1_sub.mp4"));
+	ASSERT(file_exists(dir, "2026-11-22", "holiday.mp4"));
+	ASSERT(file_exists(dir, "2026-11-22", "10-02-00 (1).mp4"));
+	ASSERT(file_exists(dir, "2026-11-22", "10-00-00.jpg"));
+	ASSERT(file_exists(dir, "Movies-2026", "10-00-00.mp4"));
+	ASSERT(file_exists(dir, "2026-1x-22", "10-00-00.mp4"));
+	ASSERT_EQ(0, rmr_storage_enforce_limit(st));
+
+	rm_day(dir, "2026-11-22");
+	rm_day(dir, "Movies-2026");
+	rm_day(dir, "2026-1x-22");
+	rmr_storage_destroy(st);
+	rmdir(dir);
+	PASS();
+}
+
+TEST storage_auto_root_without_card(void)
+{
+	/* no card partition under /mnt here: the old default, plus subdir */
+	rmr_storage_config_t cfg = {.base_path = "", .subdir = "/clips", .segment_minutes = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+	char root[256];
+	if (rmr_storage_pick_root(root, sizeof(root)) == 0)
+		SKIPm("a card is mounted on this host");
+	ASSERT_STR_EQ(RMR_STORAGE_DEFAULT_ROOT, root);
+	ASSERT_STR_EQ(RMR_STORAGE_DEFAULT_ROOT "/clips", rmr_storage_path(st));
+	rmr_storage_destroy(st);
+	PASS();
+}
+
+/* A fake card: mount points under a temp dir, sized by name (p1 64 MB,
+ * p2 1 GB, p3 4 GB) through the pick source hook. */
+static char fake_root[64];
+
+static int fake_statvfs(const char *path, struct statvfs *v)
+{
+	size_t n = strlen(fake_root);
+	if (strncmp(path, fake_root, n) != 0)
+		return statvfs(path, v);
+	uint64_t mb = strstr(path + n, "/p1") == path + n   ? 64
+		      : strstr(path + n, "/p2") == path + n ? 1024
+		      : strstr(path + n, "/p3") == path + n ? 4096
+							    : 0;
+	if (!mb)
+		return statvfs(path, v);
+	memset(v, 0, sizeof(*v));
+	v->f_frsize = v->f_bsize = 4096;
+	v->f_blocks = v->f_bfree = v->f_bavail = mb * 256;
+	return 0;
+}
+
+/* Mount table listing the given partitions ("p1", "p2", ...), each with
+ * its raptor directory present. */
+static void fake_mounts_mk(const char *const *parts, int n, bool raptor_dirs)
+{
+	char path[128], dir[128];
+	snprintf(path, sizeof(path), "%s/mounts", fake_root);
+	FILE *f = fopen(path, "w");
+	for (int i = 0; i < n; i++) {
+		snprintf(dir, sizeof(dir), "%s/%s", fake_root, parts[i]);
+		mkdir(dir, 0755);
+		snprintf(dir, sizeof(dir), "%s/%s/raptor", fake_root, parts[i]);
+		if (raptor_dirs)
+			mkdir(dir, 0755);
+		fprintf(f, "/dev/mmcblk0%s %s/%s f2fs rw 0 0\n", parts[i], fake_root, parts[i]);
+	}
+	fclose(f);
+}
+
+static void fake_mounts(const char *const *parts, int n)
+{
+	fake_mounts_mk(parts, n, true);
+}
+
+static void fake_card_setup(void)
+{
+	snprintf(fake_root, sizeof(fake_root), "/tmp/rmr_pick_test_XXXXXX");
+	mkdtemp(fake_root);
+	char mounts[128], fallback[128];
+	snprintf(mounts, sizeof(mounts), "%s/mounts", fake_root);
+	snprintf(fallback, sizeof(fallback), "%s/p1/raptor", fake_root);
+	static char prefix[80], fb[128], mt[128];
+	snprintf(prefix, sizeof(prefix), "%s/", fake_root);
+	snprintf(fb, sizeof(fb), "%s", fallback);
+	snprintf(mt, sizeof(mt), "%s", mounts);
+	rmr_storage_set_pick_source(mt, prefix, fake_statvfs, fb);
+}
+
+static void fake_card_teardown(void)
+{
+	rmr_storage_set_pick_source(NULL, NULL, NULL, NULL);
+	char cmd[128];
+	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", fake_root);
+	if (system(cmd) != 0) {
+	}
+}
+
+/* max_storage_pct caps the folder at a share of its medium (p1 = 64 MB) */
+TEST storage_enforce_pct_of_medium(void)
+{
+	fake_card_setup();
+	const char *parts[] = {"p1"};
+	fake_mounts(parts, 1);
+	char dir[160];
+	snprintf(dir, sizeof(dir), "%s/p1/raptor", fake_root);
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_pct = 10};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	const off_t mb = 1024 * 1024;
+	make_file(dir, "2026-11-21", "23-58-00.mp4", 3 * mb);
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 3 * mb);
+	make_file(dir, "2026-11-22", "00-00-00.mp4", 3 * mb);
+
+	/* 9 MB against a 6.4 MB cap: the oldest one goes */
+	ASSERT_EQ(1, rmr_storage_enforce_limit(st));
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-58-00.mp4"));
+	ASSERT(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+	ASSERT_EQ(0, rmr_storage_enforce_limit(st));
+
+	rmr_storage_destroy(st);
+	fake_card_teardown();
+	PASS();
+}
+
+/* with both caps set, the smaller one holds */
+TEST storage_enforce_smaller_cap_holds(void)
+{
+	fake_card_setup();
+	const char *parts[] = {"p1"};
+	fake_mounts(parts, 1);
+	char dir[160];
+	snprintf(dir, sizeof(dir), "%s/p1/raptor", fake_root);
+	rmr_storage_config_t cfg = {
+		.base_path = dir, .segment_minutes = 1, .max_storage_mb = 4, .max_storage_pct = 50};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	const off_t mb = 1024 * 1024;
+	make_file(dir, "2026-11-21", "23-58-00.mp4", 3 * mb);
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 3 * mb);
+
+	/* 6 MB is under 50% of 64 MB but over 4 MB */
+	ASSERT_EQ(1, rmr_storage_enforce_limit(st));
+	ASSERT(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+
+	rmr_storage_destroy(st);
+	fake_card_teardown();
+	PASS();
+}
+
+/* the background (paced) cleanup deletes a large file */
+TEST storage_cleanup_paced_deletes_large_file(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir,
+				    .segment_minutes = 1,
+				    .max_storage_mb = 1,
+				    .cleanup_delay_ms = 10};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	make_file(dir, "2026-11-21", "23-59-00.mp4", 40 * 1024 * 1024);
+	rmr_storage_request_cleanup(st);
+	for (int i = 0; i < 300 && file_exists(dir, "2026-11-21", "23-59-00.mp4"); i++)
+		usleep(10000);
+	ASSERT_FALSE(file_exists(dir, "2026-11-21", "23-59-00.mp4"));
+
+	rmr_storage_destroy(st);
+	rmdir(dir);
+	PASS();
+}
+
+/* (a) a small partition listed first must not win over a larger one */
+TEST storage_pick_root_prefers_largest(void)
+{
+	fake_card_setup();
+	const char *parts[] = {"p1", "p3"};
+	fake_mounts(parts, 2);
+	char root[256], want[256];
+	int r = rmr_storage_pick_root(root, sizeof(root));
+	snprintf(want, sizeof(want), "%s/p3/raptor", fake_root);
+	fake_card_teardown();
+	ASSERT_EQ(0, r);
+	ASSERT_STR_EQ(want, root);
+	PASS();
+}
+
+/* (d) a larger partition mounting while the current root stays writable
+ * is picked within a repick period */
+TEST storage_auto_root_follows_larger_partition(void)
+{
+	fake_card_setup();
+	const char *one[] = {"p2"};
+	fake_mounts(one, 1);
+	rmr_storage_config_t cfg = {.base_path = "", .segment_minutes = 1, .repick_ms = 50};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	char p2[256], p3[256];
+	snprintf(p2, sizeof(p2), "%s/p2/raptor", fake_root);
+	snprintf(p3, sizeof(p3), "%s/p3/raptor", fake_root);
+	bool first_ok = st && strcmp(rmr_storage_path(st), p2) == 0;
+
+	const char *two[] = {"p2", "p3"};
+	fake_mounts(two, 2);
+	bool moved = false;
+	for (int i = 0; i < 100 && st && !moved; i++) {
+		usleep(10000);
+		moved = rmr_storage_available(st) && strcmp(rmr_storage_path(st), p3) == 0;
+	}
+	rmr_storage_destroy(st);
+	fake_card_teardown();
+	ASSERT(first_ok);
+	ASSERTm("root did not move to the larger partition", moved);
+	PASS();
+}
+
+/* (b) only the 64 MB partition mounted: nothing qualifies, and the
+ * picker keeps the current root rather than moving to the fallback */
+TEST storage_auto_root_keeps_root_without_large_card(void)
+{
+	fake_card_setup();
+	const char *big[] = {"p2"};
+	fake_mounts(big, 1);
+	rmr_storage_config_t cfg = {.base_path = "", .segment_minutes = 1, .repick_ms = 20};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	char p2[256], root[256];
+	snprintf(p2, sizeof(p2), "%s/p2/raptor", fake_root);
+
+	const char *small[] = {"p1"};
+	fake_mounts(small, 1);
+	int r = rmr_storage_pick_root(root, sizeof(root));
+	for (int i = 0; i < 20 && st; i++) {
+		usleep(10000);
+		rmr_storage_available(st);
+	}
+	char now[256];
+	snprintf(now, sizeof(now), "%s", st ? rmr_storage_path(st) : "");
+	rmr_storage_destroy(st);
+	fake_card_teardown();
+	ASSERT_EQ(-1, r);
+	ASSERT_STR_EQ(p2, now);
+	PASS();
+}
+
+static int count_in_file(const char *path, const char *needle)
+{
+	char line[512];
+	int n = 0;
+	FILE *f = fopen(path, "r");
+	while (f && fgets(line, sizeof(line), f))
+		n += strstr(line, needle) != NULL;
+	if (f)
+		fclose(f);
+	return n;
+}
+
+/* (c) a writable fallback root on the small partition: stand by, and say
+ * so once per mount, not once per frame */
+TEST storage_auto_root_small_fallback_stands_by(void)
+{
+	fake_card_setup();
+	const char *small[] = {"p1"};
+	fake_mounts(small, 1);
+	char log[128];
+	snprintf(log, sizeof(log), "%s/log", fake_root);
+	rss_log_init("test", RSS_LOG_WARN, RSS_LOG_TARGET_FILE, log);
+	rmr_storage_config_t cfg = {.base_path = "", .segment_minutes = 1, .repick_ms = 10000};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	int avail = 0;
+	for (int i = 0; i < 5 && st; i++)
+		avail += rmr_storage_available(st);
+	int warns = count_in_file(log, "not recording there");
+	rmr_storage_destroy(st);
+	rss_log_init("test", RSS_LOG_INFO, RSS_LOG_TARGET_STDERR, NULL);
+	fake_card_teardown();
+	ASSERT(st);
+	ASSERT_EQ(0, avail);
+	ASSERT_EQ(1, warns);
+	PASS();
+}
+
+/* (e) the small fallback root is checked before auto-create: nothing,
+ * not even the raptor directory, is made on the small partition */
+TEST storage_auto_root_small_not_created(void)
+{
+	fake_card_setup();
+	const char *small[] = {"p1"};
+	fake_mounts_mk(small, 1, false);
+	char log[128];
+	snprintf(log, sizeof(log), "%s/log", fake_root);
+	rss_log_init("test", RSS_LOG_WARN, RSS_LOG_TARGET_FILE, log);
+	rmr_storage_config_t cfg = {.base_path = "", .segment_minutes = 1, .repick_ms = 10000};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	int avail = 0;
+	for (int i = 0; i < 3 && st; i++)
+		avail += rmr_storage_available(st);
+	char dir[256];
+	snprintf(dir, sizeof(dir), "%s/p1/raptor", fake_root);
+	struct stat sb;
+	bool created = stat(dir, &sb) == 0;
+	int warns = count_in_file(log, "not recording there");
+	rmr_storage_destroy(st);
+	rss_log_init("test", RSS_LOG_INFO, RSS_LOG_TARGET_STDERR, NULL);
+	fake_card_teardown();
+	ASSERT(st);
+	ASSERT_EQ(0, avail);
+	ASSERT_FALSEm("raptor directory created on the small partition", created);
+	ASSERT_EQ(1, warns);
+	PASS();
+}
+
+/* (f) no card mounted at all: stand by, but say nothing about a small
+ * partition: the root's directories are on the rootfs */
+TEST storage_auto_root_no_card_no_small_warning(void)
+{
+	fake_card_setup();
+	fake_mounts_mk(NULL, 0, false);
+	char dir[256], log[128];
+	snprintf(dir, sizeof(dir), "%s/p1", fake_root);
+	mkdir(dir, 0755);
+	snprintf(log, sizeof(log), "%s/log", fake_root);
+	rss_log_init("test", RSS_LOG_WARN, RSS_LOG_TARGET_FILE, log);
+	rmr_storage_config_t cfg = {.base_path = "", .segment_minutes = 1, .repick_ms = 10000};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	for (int i = 0; i < 3 && st; i++)
+		rmr_storage_available(st);
+	int warns = count_in_file(log, "not recording there");
+	rmr_storage_destroy(st);
+	rss_log_init("test", RSS_LOG_INFO, RSS_LOG_TARGET_STDERR, NULL);
+	fake_card_teardown();
+	ASSERT(st);
+	ASSERT_EQ(0, warns);
+	PASS();
+}
+
+/* Write a segment through the storage manager, as rmr does, size bytes */
+static void open_written(rmr_storage_t *st, int64_t rt, const char *suffix, off_t size, char *path,
+			 int path_size)
+{
+	int fd = rmr_storage_open_file(st, rt, suffix, path, path_size);
+	if (fd >= 0) {
+		if (ftruncate(fd, size) != 0) {
+		}
+		close(fd);
+	}
+}
+
+static bool path_exists(const char *p)
+{
+	struct stat sb;
+	return stat(p, &sb) == 0;
+}
+
+/* (g) After a timezone change (or a clock stepped back) this run's files
+ * are named before files from earlier runs. They are the newest
+ * recordings: everything older goes first. */
+TEST storage_cleanup_keeps_this_runs_files_after_tz_change(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_mb = 3};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+	const off_t mb = 1024 * 1024;
+	/* an earlier run, UTC names: 2026-11-22 12:40 */
+	make_file(dir, "2026-11-22", "12-40-00.mp4", mb);
+	make_file(dir, "2026-11-22", "12-40-00_R.mp4", mb);
+	/* this run, local names four hours back: 08:46, 08:47 */
+	char a[256], ar[256], b[256], br[256];
+	open_written(st, local_rt_us(8, 46, 0, 22), NULL, mb / 2, a, sizeof(a));
+	open_written(st, local_rt_us(8, 46, 0, 22), "R", mb / 2, ar, sizeof(ar));
+	open_written(st, local_rt_us(8, 47, 0, 22), NULL, mb / 2, b, sizeof(b));
+	open_written(st, local_rt_us(8, 47, 0, 22), "R", mb / 2, br, sizeof(br));
+
+	int deleted = rmr_storage_enforce_limit(st);
+	bool old_gone = !file_exists(dir, "2026-11-22", "12-40-00.mp4") &&
+			!file_exists(dir, "2026-11-22", "12-40-00_R.mp4");
+	bool new_kept = path_exists(a) && path_exists(ar) && path_exists(b) && path_exists(br);
+	unlink(a);
+	unlink(ar);
+	unlink(b);
+	unlink(br);
+	rm_day(dir, "2026-11-22");
+	rmr_storage_destroy(st);
+	rmdir(dir);
+	ASSERT_EQ(2, deleted);
+	ASSERTm("an earlier run's files go first", old_gone);
+	ASSERTm("this run's newer recordings are kept", new_kept);
+	PASS();
+}
+
+/* (h) Within one run the clock steps back (a GPS fix, NTP): this run's
+ * files go in the order they were written, not by name. */
+TEST storage_cleanup_this_run_in_write_order(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_mb = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+	const off_t mb = 1024 * 1024;
+	char first[256], second[256];
+	open_written(st, local_rt_us(12, 0, 0, 22), NULL, mb, first, sizeof(first));
+	open_written(st, local_rt_us(11, 0, 0, 22), NULL, mb / 2, second, sizeof(second));
+
+	int deleted = rmr_storage_enforce_limit(st);
+	bool first_gone = !path_exists(first), second_kept = path_exists(second);
+	unlink(first);
+	unlink(second);
+	rm_day(dir, "2026-11-22");
+	rmr_storage_destroy(st);
+	rmdir(dir);
+	ASSERT_EQ(1, deleted);
+	ASSERTm("the first written goes first, though named later", first_gone);
+	ASSERTm("the last written is kept, though named earlier", second_kept);
+	PASS();
+}
+
+/* (i) Earlier runs left files named in two timezones: the older file
+ * (named 12-40, UTC) goes before the newer one (named 04-46, local), by
+ * the time each was written, not by name. */
+TEST storage_cleanup_earlier_runs_by_age_not_name(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_mb = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+	const off_t mb = 1024 * 1024;
+	make_file_aged(dir, "2026-11-22", "12-40-00.mp4", mb, 3600);
+	make_file_aged(dir, "2026-11-22", "04-46-00.mp4", mb / 2, 60);
+
+	int deleted = rmr_storage_enforce_limit(st);
+	bool older_gone = !file_exists(dir, "2026-11-22", "12-40-00.mp4");
+	bool newer_kept = file_exists(dir, "2026-11-22", "04-46-00.mp4");
+	rm_day(dir, "2026-11-22");
+	rmr_storage_destroy(st);
+	rmdir(dir);
+	ASSERT_EQ(1, deleted);
+	ASSERTm("the older file goes first, though named later", older_gone);
+	ASSERTm("the newer file is kept, though named earlier", newer_kept);
+	PASS();
+}
+
+TEST storage_cleanup_runs_in_background(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_mb = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+	const off_t mb = 1024 * 1024;
+	make_file(dir, "2026-11-22", "10-00-00.mp4", mb);
+	make_file(dir, "2026-11-22", "10-01-00.mp4", mb);
+
+	rmr_storage_request_cleanup(st);
+	for (int i = 0; i < 200 && file_exists(dir, "2026-11-22", "10-00-00.mp4"); i++)
+		usleep(10000);
+	ASSERT_FALSE(file_exists(dir, "2026-11-22", "10-00-00.mp4"));
+	ASSERT(file_exists(dir, "2026-11-22", "10-01-00.mp4"));
+
+	rmr_storage_destroy(st); /* joins the thread */
+	rm_day(dir, "2026-11-22");
+	rmdir(dir);
+	PASS();
+}
+
+TEST storage_hour_dirs_layout_and_cleanup(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {
+		.base_path = dir, .segment_minutes = 1, .max_storage_mb = 1, .hour_dirs = true};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	/* a new file lands in YYYY-MM-DD/HH/ */
+	time_t now = time(NULL);
+	struct tm tm;
+	localtime_r(&now, &tm);
+	char path[512], want[512];
+	int fd = rmr_storage_open_file(st, (int64_t)now * 1000000, "R", path, sizeof(path));
+	ASSERT(fd >= 0);
+	close(fd);
+	snprintf(want, sizeof(want), "%s/%04d-%02d-%02d/%02d/%02d-%02d-%02d_R.mp4", dir,
+		 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_hour, tm.tm_min,
+		 tm.tm_sec);
+	ASSERT_STR_EQ(want, path);
+	unlink(path);
+
+	/* an old flat file and two hour dirs: oldest name goes first across
+	 * both layouts; an emptied hour dir is removed; the open file stays */
+	const off_t mb = 1024 * 1024;
+	make_file(dir, "2026-11-22", "09-59-00.mp4", mb);
+	make_file(dir, "2026-11-22/10", "10-00-00.mp4", mb);
+	make_file(dir, "2026-11-22/10", "10-00-00_R.mp4", mb);
+	make_file(dir, "2026-11-22/11", "11-00-00.mp4", mb);
+	snprintf(path, sizeof(path), "%s/2026-11-22/11/11-00-00.mp4", dir);
+	int held = open(path, O_RDONLY);
+	ASSERT(held >= 0);
+
+	ASSERT_EQ(3, rmr_storage_enforce_limit(st));
+	ASSERT_FALSE(file_exists(dir, "2026-11-22", "09-59-00.mp4"));
+	ASSERT_FALSE(file_exists(dir, "2026-11-22/10", "10-00-00_R.mp4"));
+	ASSERT(file_exists(dir, "2026-11-22/11", "11-00-00.mp4"));
+	snprintf(path, sizeof(path), "%s/2026-11-22/10", dir);
+	ASSERT_EQ(-1, access(path, F_OK));
+
+	close(held);
+	char cmd[600];
+	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+	if (system(cmd) != 0)
+		FAIL();
+	rmr_storage_destroy(st);
+	PASS();
+}
+
+/* Over 64 files grow the list, and a flat file among hour dirs is out of
+ * order until sorted: cleanup must still go oldest name first */
+TEST storage_cleanup_order_many_mixed(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {
+		.base_path = dir, .segment_minutes = 1, .max_storage_mb = 1, .hour_dirs = true};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	char names[101][16];
+	int n = 0;
+	for (int m = 0; m < 50; m++)
+		for (int s = 0; s < 60; s += 30)
+			snprintf(names[n++], sizeof(names[0]), "10-%02d-%02d.mp4", m, s);
+	const off_t kb = 1024;
+	make_file(dir, "2026-11-22", "10-30-15.mp4", 32 * kb); /* creates the day */
+	for (int i = 0; i < n; i++)
+		make_file(dir, "2026-11-22/10", names[i], 32 * kb);
+
+	ASSERT(rmr_storage_enforce_limit(st) > 0);
+	/* in name order, every deleted file is older than every kept one */
+	bool kept_seen = false;
+	for (int i = 0; i < n; i++) {
+		bool kept = file_exists(dir, "2026-11-22/10", names[i]);
+		if (strcmp(names[i], "10-30-30.mp4") == 0) {
+			bool flat = file_exists(dir, "2026-11-22", "10-30-15.mp4");
+			if (flat)
+				kept_seen = true;
+			else
+				ASSERT_FALSE(kept_seen);
+		}
+		if (kept)
+			kept_seen = true;
+		else
+			ASSERT_FALSE(kept_seen);
+	}
+	ASSERT(kept_seen);
+
+	char cmd[600];
+	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+	if (system(cmd) != 0)
+		FAIL();
+	rmr_storage_destroy(st);
+	PASS();
+}
+
+/* storage_path spelled with a trailing slash still recognises the open
+ * file (the kernel's fd path never has the double slash) */
+TEST storage_cleanup_keeps_open_with_trailing_slash(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	char base[64];
+	snprintf(base, sizeof(base), "%s/", dir);
+	rmr_storage_config_t cfg = {.base_path = base, .segment_minutes = 1, .max_storage_mb = 1};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	const off_t mb = 1024 * 1024;
+	make_file(dir, "2026-11-22", "10-00-00.mp4", 2 * mb);
+	char path[512];
+	snprintf(path, sizeof(path), "%s/2026-11-22/10-00-00.mp4", dir);
+	int held = open(path, O_RDONLY);
+	ASSERT(held >= 0);
+	ASSERT_EQ(0, rmr_storage_enforce_limit(st));
+	ASSERT(file_exists(dir, "2026-11-22", "10-00-00.mp4"));
+
+	close(held);
+	char cmd[600];
+	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+	if (system(cmd) != 0)
+		FAIL();
+	rmr_storage_destroy(st);
+	PASS();
+}
+
+static void rm_tree(const char *dir)
+{
+	char cmd[300];
+	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+	if (system(cmd) != 0) {
+	}
+}
+
+/* A lock moves the file into the locked tree under the same date/hour path;
+ * a second lock is a no-op and a vanished file reports ENOENT. */
+TEST storage_lock_file_moves_and_is_idempotent(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	char lockdir[300];
+	snprintf(lockdir, sizeof(lockdir), "%s/locked", dir);
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .hour_dirs = true};
+	rmr_storage_config_t lcfg = {.base_path = lockdir, .segment_minutes = 1, .hour_dirs = true};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	rmr_storage_t *lk = rmr_storage_create(&lcfg);
+	ASSERT(st && lk);
+
+	char path[256], moved[256], want[320];
+	int fd = rmr_storage_open_file_at(st, 1796389320LL * 1000000, 0, "R", path, sizeof(path));
+	ASSERT(fd >= 0);
+	ASSERT_EQ(5, write(fd, "video", 5));
+
+	ASSERT_EQ(0, rmr_storage_lock_file(lk, path, moved, sizeof(moved)));
+	snprintf(want, sizeof(want), "%s/2026-12-04/13/13-02-00_R.mp4", lockdir);
+	ASSERT_STR_EQ(want, moved);
+	ASSERT_EQ(-1, access(path, F_OK));
+	ASSERT_EQ(0, access(moved, F_OK));
+	/* the descriptor still writes to the moved file */
+	ASSERT_EQ(3, write(fd, "end", 3));
+	close(fd);
+	struct stat sb;
+	ASSERT_EQ(0, stat(moved, &sb));
+	ASSERT_EQ(8, (int)sb.st_size);
+
+	char again[256];
+	ASSERT_EQ(1, rmr_storage_lock_file(lk, moved, again, sizeof(again)));
+	ASSERT_STR_EQ(moved, again);
+	ASSERT_EQ(-1, rmr_storage_lock_file(lk, path, again, sizeof(again)));
+	ASSERT_EQ(ENOENT, errno);
+
+	rmr_storage_destroy(lk);
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
+/* The main tree's loop deletion never reaches the locked tree under it */
+TEST storage_enforce_leaves_locked_tree(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	char lockdir[300];
+	snprintf(lockdir, sizeof(lockdir), "%s/locked", dir);
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .max_storage_mb = 1};
+	rmr_storage_config_t lcfg = {
+		.base_path = lockdir, .segment_minutes = 1, .max_storage_mb = 50};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	rmr_storage_t *lk = rmr_storage_create(&lcfg);
+	ASSERT(st && lk);
+
+	char locked[256], moved[256], a[256], b[256];
+	open_written(st, local_rt_us(10, 0, 0, 22), NULL, 2 << 20, locked, sizeof(locked));
+	ASSERT_EQ(0, rmr_storage_lock_file(lk, locked, moved, sizeof(moved)));
+	open_written(st, local_rt_us(10, 1, 0, 22), NULL, 2 << 20, a, sizeof(a));
+	open_written(st, local_rt_us(10, 2, 0, 22), NULL, 2 << 20, b, sizeof(b));
+
+	rmr_storage_enforce_limit(st);
+	ASSERT(path_exists(moved));
+	ASSERT(!path_exists(a));
+
+	rmr_storage_destroy(lk);
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
+/* File names are the local time at the offset given, date and hour dirs too */
+TEST storage_open_file_at_names_local_time(void)
+{
+	char dir[] = "/tmp/rmr_storage_test_XXXXXX";
+	ASSERT(mkdtemp(dir));
+	rmr_storage_config_t cfg = {.base_path = dir, .segment_minutes = 1, .hour_dirs = true};
+	rmr_storage_t *st = rmr_storage_create(&cfg);
+	ASSERT(st);
+
+	/* 2026-12-04 13:02:00 UTC, UTC-8: the drive's flip from 13/13-02-00 */
+	char path[256], want[320];
+	int fd = rmr_storage_open_file_at(st, 1796389320LL * 1000000, -8 * 3600, NULL, path,
+					  sizeof(path));
+	ASSERT(fd >= 0);
+	close(fd);
+	snprintf(want, sizeof(want), "%s/2026-12-04/05/05-02-00.mp4", dir);
+	ASSERT_STR_EQ(want, path);
+	/* across local midnight: UTC 02:00 on the 5th is the 4th at 18:00 */
+	fd = rmr_storage_open_file_at(st, 1796436000LL * 1000000, -8 * 3600, "R", path,
+				      sizeof(path));
+	ASSERT(fd >= 0);
+	close(fd);
+	snprintf(want, sizeof(want), "%s/2026-12-04/18/18-00-00_R.mp4", dir);
+	ASSERT_STR_EQ(want, path);
+
+	rmr_storage_destroy(st);
+	rm_tree(dir);
+	PASS();
+}
+
+/* One stamp keeps its zone offset: front and rear of a period are named
+ * alike even when the zone changes between their opens */
+TEST storage_name_stamp_holds_zone(void)
+{
+	char *old = getenv("TZ");
+	char saved[64] = "";
+	if (old)
+		snprintf(saved, sizeof(saved), "%s", old);
+
+	rmr_name_stamp_t s = {0};
+	uint32_t front = 0, rear = 0;
+	setenv("TZ", "UTC0", 1);
+	ASSERT_EQ(0, rmr_tz_offset(1796389320LL * 1000000));
+	rmr_name_stamp_take(&s, &front, 1000, 1796389320LL * 1000000, 5000);
+	ASSERT_EQ(0, s.utc_off_s);
+	setenv("TZ", "PST8", 1);
+	ASSERT_EQ(-8 * 3600, rmr_tz_offset(1796389320LL * 1000000));
+	rmr_name_stamp_take(&s, &rear, 1040, 1796389320LL * 1000000 + 40, 5000);
+	ASSERT_EQ(0, s.utc_off_s);
+	/* the next period takes the zone now in force */
+	rmr_name_stamp_take(&s, &front, 6000, 1796389380LL * 1000000, 9000);
+	ASSERT_EQ(-8 * 3600, s.utc_off_s);
+
+	if (old)
+		setenv("TZ", saved, 1);
+	else
+		unsetenv("TZ");
+	tzset();
+	PASS();
+}
+
 SUITE(storage_suite)
 {
 	RUN_TEST(storage_boundary_from_mid_period);
@@ -172,4 +1196,33 @@ SUITE(storage_suite)
 	RUN_TEST(storage_available_existing_dir);
 	RUN_TEST(storage_autocreate_on_mounted_fs);
 	RUN_TEST(storage_refuses_rootfs_autocreate);
+	RUN_TEST(storage_open_file_suffix);
+	RUN_TEST(storage_open_file_never_truncates);
+	RUN_TEST(storage_name_stamp_pairs_tracks);
+	RUN_TEST(storage_name_stamp_never_reuses_own);
+	RUN_TEST(storage_name_stamp_holds_zone);
+	RUN_TEST(storage_open_file_at_names_local_time);
+	RUN_TEST(storage_lock_file_moves_and_is_idempotent);
+	RUN_TEST(storage_enforce_leaves_locked_tree);
+	RUN_TEST(storage_enforce_deletes_pairs_together);
+	RUN_TEST(storage_enforce_keeps_open_segments);
+	RUN_TEST(storage_cleanup_runs_in_background);
+	RUN_TEST(storage_hour_dirs_layout_and_cleanup);
+	RUN_TEST(storage_cleanup_order_many_mixed);
+	RUN_TEST(storage_cleanup_keeps_open_with_trailing_slash);
+	RUN_TEST(storage_cleanup_keeps_this_runs_files_after_tz_change);
+	RUN_TEST(storage_cleanup_this_run_in_write_order);
+	RUN_TEST(storage_cleanup_earlier_runs_by_age_not_name);
+	RUN_TEST(storage_enforce_min_free_oldest_first);
+	RUN_TEST(storage_enforce_pct_of_medium);
+	RUN_TEST(storage_enforce_smaller_cap_holds);
+	RUN_TEST(storage_cleanup_paced_deletes_large_file);
+	RUN_TEST(storage_auto_root_without_card);
+	RUN_TEST(storage_pick_root_prefers_largest);
+	RUN_TEST(storage_auto_root_follows_larger_partition);
+	RUN_TEST(storage_auto_root_keeps_root_without_large_card);
+	RUN_TEST(storage_auto_root_small_fallback_stands_by);
+	RUN_TEST(storage_auto_root_small_not_created);
+	RUN_TEST(storage_auto_root_no_card_no_small_warning);
+	RUN_TEST(storage_enforce_touches_only_our_names);
 }

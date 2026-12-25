@@ -42,10 +42,15 @@ SRT_PORT=19000
 DAEMON_PIDS=""
 RINGS_PID=""
 FAIL=0
+# Set on the script's last line. The EXIT trap below runs for every exit,
+# so without it a run that stopped early (set -e, or a preflight exit)
+# would report a pass when the sanitizer logs it had were clean.
+FINISHED=0
 
 # ── Cleanup ──
 
 cleanup() {
+    local rc=$?
     echo ""
     echo "=== Shutdown ==="
 
@@ -109,6 +114,9 @@ cleanup() {
         exit 1
     elif [ "$FAIL" -ne 0 ]; then
         echo "FAILED — $FAIL test phase(s) failed"
+        exit 1
+    elif [ "$FINISHED" -ne 1 ]; then
+        echo "FAILED — stopped before its last phase (exit $rc)"
         exit 1
     else
         echo "PASSED — $SAN_MODE clean"
@@ -213,6 +221,9 @@ enabled = false
 [recording]
 enabled = false
 
+[telematics]
+gps_replay = $LOG_DIR/drive.nmea
+
 [webrtc]
 enabled = true
 udp_port = $RWD_UDP_PORT
@@ -239,13 +250,24 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
 
 CONFIG="$LOG_DIR/leak-test.conf"
 
+python3 - "$LOG_DIR/drive.nmea" <<'NMEA_EOF'
+import sys
+from functools import reduce
+def s(body):
+    return "$%s*%02X\n" % (body, reduce(lambda a, c: a ^ ord(c), body, 0))
+with open(sys.argv[1], "w") as f:
+    for i in range(60):
+        t = "1200%02d.000" % i
+        f.write(s("GNRMC,%s,A,3403.%04d,N,11814.6000,W,19.44,45.0,181126,,,A" % (t, 1000 + i)))
+NMEA_EOF
+
 # ── Clean state ──
 
 mkdir -p /var/run/rss 2>/dev/null || { sudo mkdir -p /var/run/rss && sudo chmod 1777 /var/run/rss; }
 rm -f /var/run/rss/*.pid /var/run/rss/*.sock 2>/dev/null || true
 rm -f /dev/shm/rss_ring_* /dev/shm/rss_osd_* 2>/dev/null || true
 
-for d in rvd rsd rhd rod ric rmr rwd rsr create_rings; do
+for d in rvd rsd rhd rod ric rtd rmr rwd rsr create_rings; do
     pkill -f "asan-out/$d" 2>/dev/null || true
 done
 sleep 0.5
@@ -275,6 +297,7 @@ start_daemon rad "$OUT/rad" -c "$CONFIG" -f
 start_daemon rhd "$OUT/rhd" -c "$CONFIG" -f
 start_daemon rod "$OUT/rod" -c "$CONFIG" -f
 start_daemon ric "$OUT/ric" -c "$CONFIG" -f
+start_daemon rtd "$OUT/rtd" -c "$CONFIG" -f
 start_daemon rwd "$OUT/rwd" -c "$CONFIG" -f
 start_daemon rsr "$OUT/rsr" -c "$CONFIG" -f
 
@@ -324,9 +347,9 @@ whip_cycle() {
     resp=$(curl -s -D - -o /dev/null --max-time 3 \
         -X POST "http://127.0.0.1:$RWD_HTTP_PORT/whip" \
         -H "Content-Type: application/sdp" \
-        -d "$WHIP_SDP" 2>/dev/null)
+        -d "$WHIP_SDP" 2>/dev/null) || true
     local loc
-    loc=$(echo "$resp" | grep -i "^Location:" | tr -d '\r' | awk '{print $2}')
+    loc=$(echo "$resp" | grep -i "^Location:" | tr -d '\r' | awk '{print $2}') || true
     if [ -n "$loc" ]; then
         sleep 0.2
         curl -s -o /dev/null --max-time 2 \
@@ -573,3 +596,5 @@ if [ "$DURATION" -gt 0 ]; then
 fi
 
 # ── Shutdown (handled by cleanup trap) ──
+
+FINISHED=1

@@ -17,14 +17,18 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <unistd.h>
 #include <netinet/in.h>
 
-#define RSD_MAX_CLIENTS	     8
-#define RSD_VIDEO_PT	     96
-#define RSD_JPEG_PT	     26
-#define RSD_VIDEO_CLOCK	     90000
-#define RSD_BUF_SIZE	     4096
-#define RSD_IDLE_TIMEOUT_SEC 60 /* disconnect idle clients (slowloris protection) */
+#define RSD_MAX_CLIENTS	      8
+#define RSD_VIDEO_PT	      96
+#define RSD_JPEG_PT	      26
+#define RSD_VIDEO_CLOCK	      90000
+#define RSD_BUF_SIZE	      4096
+#define RSD_TLS_HANDSHAKE_SEC 5 /* whole TLS handshake, not each read of it */
+#define RSD_TLS_RECORD_SEC    5 /* a started TLS record must complete in this time */
+#define RSD_MAX_HANDSHAKES    8
+#define RSD_IDLE_TIMEOUT_SEC  60 /* disconnect idle clients (slowloris protection) */
 
 /* RTCP Sender Report cadence (RFC 3550 recommends ~5 s).  The first SR
  * goes out ~1 s after PLAY so NVRs (ffmpeg/Frigate/go2rtc) get their
@@ -79,6 +83,16 @@ typedef struct {
 
 /* Send queue: types and policy live in rsd_sendq.h */
 
+/* Writer handed to compy for every byte a client's connection carries; see
+ * rsd_session.c. */
+typedef struct rsd_conn_writer {
+	Compy_Writer inner;
+	struct rsd_client *client;
+} rsd_conn_writer_t;
+
+#define RSD_WAIT_REQUEST 1 /* a buffered request awaits write_lock */
+#define RSD_WAIT_RECORD	 2 /* TLS: the next record is not all here yet */
+
 /* Per-client state */
 typedef struct rsd_client {
 	struct rsd_server *srv; /* back-pointer to server (set once at accept) */
@@ -104,7 +118,7 @@ typedef struct rsd_client {
 	uint32_t last_audio_client_ts; /* per-client monotonic enforcement */
 	bool has_last_audio_client_ts;
 	bool is_tcp;
-	int stream_idx;	      /* RSD_STREAM_MAIN or RSD_STREAM_SUB */
+	int stream_idx;	      /* RSD_STREAM_*, -1 until a request names one */
 	uint32_t video_codec; /* RSS_CODEC_H264 or RSS_CODEC_H265 */
 
 	/* Backchannel (client → server audio) */
@@ -141,16 +155,38 @@ typedef struct rsd_client {
 	 * clients_lock (reader threads take clients_lock → write_lock). */
 	bool play_pending;
 
+	/* DESCRIBE parked until the stream's parameter sets are cached: the
+	 * time it gives up (0 = not waiting), and the request to dispatch
+	 * again instead of consuming it. */
+	int64_t describe_deadline_us;
+	bool describe_retry;
+
 	/* RTSP parse buffer */
 	char recv_buf[RSD_BUF_SIZE];
 	size_t recv_len;
 
 	/* Connection tracking */
 	int64_t last_activity; /* monotonic timestamp (us) */
+	int64_t connected_us;  /* when it was accepted */
+	bool authed;	       /* a request has passed the auth check (or none is set) */
+	/* A parked request is dispatched again, whole, until it can be answered
+	 * (a DESCRIBE waiting for parameter sets): its auth check is not repeated.
+	 * A Digest answer with qop=auth carries a counter the second check would
+	 * take for a replay. */
+	bool auth_retry_ok;
+	uint32_t auth_retry_cseq;
 
 	/* Write mutex — serializes RTP data (send thread) and RTSP
 	 * responses (server thread) on TCP interleaved connections. */
 	pthread_mutex_t write_lock;
+	rsd_conn_writer_t cw;
+	atomic_bool aborted;	/* a write failed or timed out; the fd is shut down */
+	atomic_bool ctl_wanted; /* the event loop is waiting to take write_lock */
+	bool deferred;		/* parked, fd out of epoll; see RSD_WAIT_* */
+	uint8_t wait;
+	int64_t record_since; /* TLS: since when the next record has been incomplete */
+	bool tls_more;	      /* TLS: decrypted bytes still held by the library */
+	int64_t deferred_since;
 
 	/* Send queue (per-client, decouples reader from I/O) */
 	rsd_sendq_t sendq;
@@ -198,7 +234,28 @@ typedef struct {
 	_Atomic uint16_t vps_len;
 	_Atomic uint16_t sps_len;
 	_Atomic uint16_t pps_len;
+
+	/* Set by a DESCRIBE that found no parameter sets cached; the reader
+	 * thread, which owns the ring, asks the producer for an IDR. */
+	atomic_bool params_wanted;
 } rsd_ring_ctx_t;
+
+#ifdef COMPY_HAS_TLS
+/* A TLS handshake in flight. compy's accept blocks on the socket, so it runs
+ * on its own thread; the event loop cuts it at its deadline by shutting the
+ * socket down. */
+typedef struct {
+	pthread_t tid;
+	bool used;
+	bool cut;
+	int fd;
+	struct sockaddr_storage addr;
+	int64_t started_us;
+	atomic_bool done;
+	Compy_TlsContext *ctx;
+	Compy_TlsConn *conn;
+} rsd_handshake_t;
+#endif
 
 /* Server state */
 typedef struct rsd_server {
@@ -235,6 +292,8 @@ typedef struct rsd_server {
 	int max_clients;     /* runtime limit (≤ RSD_MAX_CLIENTS) */
 	int session_timeout; /* RTSP session timeout in seconds */
 	int tcp_sndbuf;	     /* TCP send buffer size (bytes) */
+	int preauth_timeout; /* seconds a connection may go without one accepted request */
+	int send_timeout;    /* seconds a TCP write may make no progress before the client is cut */
 	bool rtcp_sr;	     /* send RTCP Sender Reports (default true) */
 	bool jpeg_enabled;   /* expose JPEG streams (default false) */
 	bool sei_timecode;   /* per-frame ST 0604 UTC SEI (default true) */
@@ -262,8 +321,18 @@ typedef struct rsd_server {
 #ifdef COMPY_HAS_TLS
 	/* TLS context for RTSPS (NULL = plain RTSP) */
 	Compy_TlsContext *tls_ctx;
+	rsd_handshake_t hs[RSD_MAX_HANDSHAKES];
 #endif
 } rsd_server_t;
+
+/* Send-thread side of write_lock: let a waiting event loop in first, so a
+ * connection that keeps the lock busy cannot starve its own keepalives. */
+static inline void rsd_send_lock(rsd_client_t *c)
+{
+	for (int i = 0; i < 20 && atomic_load_explicit(&c->ctl_wanted, memory_order_relaxed); i++)
+		usleep(1000);
+	pthread_mutex_lock(&c->write_lock);
+}
 
 /* rsd_server.c */
 int rsd_server_init(rsd_server_t *srv);
@@ -271,7 +340,12 @@ void rsd_server_run(rsd_server_t *srv);
 void rsd_server_deinit(rsd_server_t *srv);
 
 /* rsd_session.c */
-void rsd_handle_rtsp_data(rsd_client_t *client, const char *data, size_t len);
+/* Answers every complete request buffered for the client. False when the
+ * connection's write_lock was busy: that request is still buffered, call
+ * again. */
+bool rsd_handle_rtsp_data(rsd_client_t *client);
+void rsd_conn_writer_init(rsd_client_t *client);
+void rsd_client_abort(rsd_client_t *client, bool stalled);
 void rsd_endpoints_load(rsd_server_t *srv, rss_config_t *cfg);
 
 /* rsd_ring_reader.c */

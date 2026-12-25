@@ -17,6 +17,7 @@
 #include "rwd_sendq.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <netinet/in.h>
@@ -307,16 +308,33 @@ int rwd_ice_send_check(rwd_server_t *srv, rwd_client_t *c, const char *dest_ip, 
 
 /* ── rwd_sdp.c ── */
 
+/* Why rwd_sdp_parse_offer_r rejected an SDP offer. Nonzero = rejected. */
+typedef enum {
+	RWD_SDP_OK = 0,
+	RWD_SDP_ERR_SYNTAX,
+	RWD_SDP_ERR_ICE_CREDENTIALS,
+	RWD_SDP_ERR_NO_FINGERPRINT,
+	RWD_SDP_ERR_NO_H264,
+	RWD_SDP_ERR_NO_LOCAL_IP,
+	RWD_SDP_ERR_UNKNOWN
+} rwd_sdp_reject_t;
+
 int rwd_sdp_parse_offer(const char *sdp, rwd_sdp_offer_t *offer);
+rwd_sdp_reject_t rwd_sdp_parse_offer_r(const char *sdp, rwd_sdp_offer_t *offer);
 int rwd_sdp_generate_answer(rwd_client_t *c, const rwd_server_t *srv, char *buf, size_t buf_size);
 
 /* ── rwd_signaling.c ── */
 
 void rwd_signaling_handle(rwd_server_t *srv, int client_fd,
 			  const struct sockaddr_storage *local_addr);
+/* Serve one connection on a worker thread (or refuse it when all are busy) */
+void rwd_signaling_dispatch(rwd_server_t *srv, int client_fd,
+			    const struct sockaddr_storage *local_addr);
 void rwd_signaling_cleanup(void);
-rwd_client_t *rwd_client_from_offer(rwd_server_t *srv, const char *sdp, int stream_idx,
-				    char *sdp_answer, size_t sdp_answer_size);
+bool rwd_client_from_offer(rwd_server_t *srv, const char *sdp, int stream_idx, char *sdp_answer,
+			   size_t sdp_answer_size, rwd_sdp_reject_t *reject,
+			   char session_id_out[RWD_SESSION_ID_LEN * 2 + 1]);
+int rwd_session_punch(rwd_server_t *srv, const char *session_id);
 
 /* ── rwd_media.c ── */
 
@@ -345,11 +363,12 @@ int rwd_random_bytes(uint8_t *buf, size_t len);
 typedef struct {
 	rwd_server_t *srv;
 	pthread_t thread;
-	volatile bool running;
+	atomic_bool running; /* cleared by rwd_webtorrent_stop on the main thread */
 
 	char share_key[32];
-	char info_hash[48]; /* base64 SHA256, 44 chars + null */
-	char peer_id[41];   /* hex random, 40 chars + null */
+	char info_hash[128]; /* JSON literal of the 20-byte binary string, quotes included
+			      * (wt_bin_json_literal: up to 20 * 6 + 3) */
+	char peer_id[21];   /* "-RP0001-" + 12 random characters + null */
 
 	char tracker_url[256];
 	char stun_server[128];

@@ -167,16 +167,40 @@ static void *mock_null_ptr(void *ctx, ...)
 
 /* ── Encoder: per-channel operations ── */
 
+/*
+ * RSS_MOCK_ENC_CREATE_FAIL=<chn>[:<max_pixels>]  channel <chn> can't be
+ * created (-ENOMEM, as the IMP encoder answers when rmem runs out), or only
+ * above max_pixels when that is given. Lets a test run out of encoder
+ * memory on one channel without touching the others.
+ */
+static bool mock_enc_create_fails(int chn, const rss_video_config_t *cfg)
+{
+	const char *v = getenv("RSS_MOCK_ENC_CREATE_FAIL");
+	if (!v || !*v || atoi(v) != chn)
+		return false;
+	const char *colon = strchr(v, ':');
+	if (!colon)
+		return true;
+	unsigned long max_px = strtoul(colon + 1, NULL, 10);
+	return (unsigned long)cfg->width * cfg->height > max_px;
+}
+
 static int mock_enc_create_channel(void *ctx, int chn, const rss_video_config_t *cfg)
 {
 	rss_hal_ctx_t *hal = ctx;
 	if (chn < 0 || chn >= MOCK_MAX_CHANNELS)
 		return -EINVAL;
+	if (mock_enc_create_fails(chn, cfg))
+		return -ENOMEM;
 
 	mock_channel_t *ch = &hal->channels[chn];
 	ch->cfg = *cfg;
 	ch->frame_seq = 0;
 	ch->active = true;
+	if (getenv("RSS_MOCK_TRACE_ENC"))
+		fprintf(stderr, "mock: enc chn %d %s %ux%u ivdc=%d\n", chn,
+			cfg->codec == RSS_CODEC_JPEG ? "jpeg" : "video", cfg->width, cfg->height,
+			cfg->ivdc ? 1 : 0);
 	return RSS_OK;
 }
 
@@ -458,8 +482,14 @@ static int mock_fs_create_channel(void *ctx, int chn, const rss_fs_config_t *cfg
 
 static int mock_enc_get_fps(void *ctx, int chn, uint32_t *fps_num, uint32_t *fps_den)
 {
-	(void)ctx;
-	(void)chn;
+	/* The rate the channel was created with, as the SDK reports it. */
+	rss_hal_ctx_t *hal = ctx;
+	if (chn >= 0 && chn < MOCK_MAX_CHANNELS && hal->channels[chn].active &&
+	    hal->channels[chn].cfg.fps_num > 0) {
+		*fps_num = hal->channels[chn].cfg.fps_num;
+		*fps_den = hal->channels[chn].cfg.fps_den ? hal->channels[chn].cfg.fps_den : 1;
+		return RSS_OK;
+	}
 	*fps_num = 25;
 	*fps_den = 1;
 	return RSS_OK;
@@ -566,7 +596,7 @@ static int mock_get_exposure(void *ctx, rss_exposure_t *exp)
 	return RSS_OK;
 }
 
-static int mock_isp_get_u8(void *ctx, uint8_t *val)
+static int mock_isp_get_u8(void *ctx, int *val)
 {
 	(void)ctx;
 	*val = 128;
@@ -647,6 +677,34 @@ static int mock_isp_get_sensor_fps(void *ctx, uint32_t *fps_num, uint32_t *fps_d
 	return RSS_OK;
 }
 
+/*
+ * RSS_MOCK_DIRECT_SENSORS=<n>  the ISP driver was loaded with direct_mode=n;
+ *                              absent, the HAL cannot tell, as on SoCs where
+ *                              the parameter means something else; "error",
+ *                              the parameter exists but cannot be read
+ */
+static int mock_isp_get_direct_sensors(void *ctx, int *count)
+{
+	(void)ctx;
+	const char *v = getenv("RSS_MOCK_DIRECT_SENSORS");
+
+	if (!v)
+		return RSS_ERR_NOTSUP;
+	if (strcmp(v, "error") == 0)
+		return RSS_ERR_IO;
+	if (!count)
+		return RSS_ERR_INVAL;
+	*count = atoi(v);
+	return RSS_OK;
+}
+
+/* The per-sensor slot takes the sensor index before the struct */
+static int mock_get_exposure_n(void *ctx, int sensor_idx, rss_exposure_t *exp)
+{
+	(void)sensor_idx;
+	return mock_get_exposure(ctx, exp);
+}
+
 /* ── Audio ── */
 
 static int mock_audio_init(void *ctx, const rss_audio_config_t *cfg)
@@ -664,9 +722,22 @@ static int mock_audio_read_frame(void *ctx, int dev, int chn, rss_audio_frame_t 
 	(void)block;
 	static int16_t pcm_buf[320];
 	static uint32_t seq;
+	static struct timespec next;
 
-	struct timespec ts = {.tv_sec = 0, .tv_nsec = 20000000};
-	nanosleep(&ts, NULL);
+	/* Pace on an absolute 20ms grid like a real ADC: a relative sleep adds
+	 * the caller's per-chunk work to every period, so the mock delivered
+	 * audio slower than its sample rate and rad's clock (correctly) slewed
+	 * frame intervals off the codec grid once several encoders ran. */
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	int64_t now_ns = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+	int64_t next_ns = (int64_t)next.tv_sec * 1000000000 + next.tv_nsec;
+	if (next_ns == 0 || now_ns - next_ns > 1000000000LL)
+		next_ns = now_ns; /* first call, or stalled > 1s: restart the grid */
+	next_ns += 20000000;
+	next.tv_sec = (time_t)(next_ns / 1000000000);
+	next.tv_nsec = (long)(next_ns % 1000000000);
+	clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
 
 	frame->data = pcm_buf;
 	frame->length = sizeof(pcm_buf);
@@ -712,10 +783,18 @@ static const rss_hal_caps_t mock_caps = {
 	.has_bcsh_hue = true,
 };
 
+/* RSS_MOCK_ISP_OSD=1: report an ISP OSD, as T23/T32/T33/T40/T41 do */
 static const rss_hal_caps_t *mock_get_caps(void *ctx)
 {
 	(void)ctx;
-	return &mock_caps;
+	static rss_hal_caps_t with_isp_osd;
+
+	if (!getenv("RSS_MOCK_ISP_OSD"))
+		return &mock_caps;
+	with_isp_osd = mock_caps;
+	with_isp_osd.has_isp_osd = true;
+	with_isp_osd.max_isp_osd_regions = 8;
+	return &with_isp_osd;
 }
 
 /* ── Static ops table ── */
@@ -846,6 +925,7 @@ static const rss_hal_ops_t mock_ops = {
 	.isp_get_max_again = (void *)mock_isp_get_u32,
 	.isp_get_max_dgain = (void *)mock_isp_get_u32,
 	.isp_get_sensor_fps = mock_isp_get_sensor_fps,
+	.isp_get_direct_sensors = mock_isp_get_direct_sensors,
 	.isp_get_sinter_strength = (void *)mock_isp_get_u8,
 	.isp_get_temper_strength = (void *)mock_isp_get_u8,
 	.isp_get_dpc_strength = (void *)mock_isp_get_u8,
@@ -871,7 +951,7 @@ static const rss_hal_ops_t mock_ops = {
 	.isp_set_ae_comp_n = (void *)mock_ok,
 	.isp_set_max_again_n = (void *)mock_ok,
 	.isp_set_max_dgain_n = (void *)mock_ok,
-	.isp_get_exposure_n = (void *)mock_get_exposure,
+	.isp_get_exposure_n = mock_get_exposure_n,
 
 	/* OSD */
 	.osd_set_pool_size = (void *)mock_ok,

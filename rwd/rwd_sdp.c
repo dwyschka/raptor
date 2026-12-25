@@ -15,6 +15,34 @@
 
 #include "rwd.h"
 
+/* A candidate address becomes a destination for a STUN request from the
+ * camera, so an offer must not be able to aim it at the camera itself, at
+ * multicast or broadcast, or at a name rather than an address. Private
+ * ranges stay: a viewer on the same LAN is a legitimate peer. */
+static bool candidate_addr_allowed(const char *addr)
+{
+	struct in_addr a4;
+	struct in6_addr a6;
+
+	if (inet_pton(AF_INET6, addr, &a6) == 1) {
+		if (IN6_IS_ADDR_UNSPECIFIED(&a6) || IN6_IS_ADDR_LOOPBACK(&a6) ||
+		    IN6_IS_ADDR_LINKLOCAL(&a6) || IN6_IS_ADDR_MULTICAST(&a6))
+			return false;
+		if (IN6_IS_ADDR_V4MAPPED(&a6)) {
+			memcpy(&a4, &a6.s6_addr[12], 4);
+			goto v4;
+		}
+		return true;
+	}
+	if (inet_pton(AF_INET, addr, &a4) != 1)
+		return false;
+v4:;
+	uint32_t h = ntohl(a4.s_addr);
+	if ((h >> 24) == 0 || (h >> 24) == 127 || (h >> 16) == 0xA9FE || h >= 0xE0000000u)
+		return false;
+	return true;
+}
+
 /* ── Line-by-line SDP parser helpers ── */
 
 /* Get next SDP line. Handles both CRLF and bare LF line endings.
@@ -72,7 +100,7 @@ static const char *sdp_attr_value(const char *line, const char *key)
 
 /* ── Parse SDP offer from browser ── */
 
-int rwd_sdp_parse_offer(const char *sdp, rwd_sdp_offer_t *offer)
+static rwd_sdp_reject_t parse_offer_internal(const char *sdp, rwd_sdp_offer_t *offer)
 {
 	memset(offer, 0, sizeof(*offer));
 	offer->video_pt = -1;
@@ -223,7 +251,8 @@ int rwd_sdp_parse_offer(const char *sdp, rwd_sdp_offer_t *offer)
 			uint32_t prio;
 			if (sscanf(line + 12, "%31s %d %7s %u %63s %d typ %15s", foundation,
 				   &component, transport, &prio, addr, &cport, ctype) == 7 &&
-			    strcasecmp(transport, "UDP") == 0 && cport > 0 && cport <= 65535) {
+			    strcasecmp(transport, "UDP") == 0 && cport > 0 && cport <= 65535 &&
+			    candidate_addr_allowed(addr)) {
 				rss_strlcpy(offer->candidates[offer->candidate_count].ip, addr,
 					    sizeof(offer->candidates[0].ip));
 				offer->candidates[offer->candidate_count].port = (uint16_t)cport;
@@ -235,20 +264,37 @@ int rwd_sdp_parse_offer(const char *sdp, rwd_sdp_offer_t *offer)
 
 	if (!offer->ice_ufrag[0] || !offer->ice_pwd[0]) {
 		RSS_WARN("SDP: missing ICE credentials");
-		return -1;
+		return RWD_SDP_ERR_ICE_CREDENTIALS;
 	}
 	if (!offer->fingerprint[0]) {
 		RSS_WARN("SDP: missing DTLS fingerprint");
-		return -1;
+		return RWD_SDP_ERR_NO_FINGERPRINT;
 	}
 	if (!offer->has_video || offer->video_pt < 0) {
 		RSS_WARN("SDP: no H264 video offered");
-		return -1;
+		return RWD_SDP_ERR_NO_H264;
 	}
 
+	return RWD_SDP_OK;
+}
+
+/* Accept/reject wrapper for callers that only need a verdict; kept so the
+ * fuzz shim (and any future caller) can use the bare-int signature. */
+rwd_sdp_reject_t rwd_sdp_parse_offer_r(const char *sdp, rwd_sdp_offer_t *offer)
+{
+	rwd_sdp_reject_t r = parse_offer_internal(sdp, offer);
+	if (r != RWD_SDP_OK)
+		return r;
 	RSS_DEBUG("SDP offer: ufrag=%s video_pt=%d audio_pt=%d mid_v=%s mid_a=%s", offer->ice_ufrag,
 		  offer->video_pt, offer->audio_pt, offer->mid_video, offer->mid_audio);
-	return 0;
+	return RWD_SDP_OK;
+}
+
+/* Bare-int signature kept for the fuzz target and existing callers:
+ * 0 = accepted, nonzero = a rwd_sdp_reject_t code. */
+int rwd_sdp_parse_offer(const char *sdp, rwd_sdp_offer_t *offer)
+{
+	return (int)rwd_sdp_parse_offer_r(sdp, offer);
 }
 
 /* ── Generate SDP answer ── */

@@ -6,16 +6,22 @@
  */
 
 #include <ctype.h>
+#include <errno.h>
 #include <inttypes.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <poll.h>
 #include <sys/epoll.h>
+#include <sys/socket.h>
 #include <rss_net.h>
 #include <rss_aac.h>
 
 #include "rsd.h"
+#include "rsd_conn.h"
+#include "rsd_rtp_info.h"
 
 /* Base64 encode for sprop-parameter-sets */
 static int b64_encode(const uint8_t *src, int len, char *dst, int dst_size)
@@ -246,7 +252,7 @@ void rsd_endpoints_load(rsd_server_t *srv, rss_config_t *cfg)
  *   3. Legacy /main, /sub, / — only if that stream has a blank alias.
  *   4. Bare /audio, /backchannel → main — only if main has a blank alias.
  */
-static int detect_stream_idx(const rsd_server_t *srv, CharSlice99 uri)
+static int resolve_path(const rsd_server_t *srv, CharSlice99 uri)
 {
 	CharSlice99 base = uri;
 	bool is_subresource = false;
@@ -290,6 +296,73 @@ static int detect_stream_idx(const rsd_server_t *srv, CharSlice99 uri)
 	return -1;
 }
 
+/* The stream a request URI names, or -1. DESCRIBE, SETUP and PLAY all go
+ * through here, so the alias gate holds whichever request a client opens
+ * with. A trailing '/' (the Content-Base form) and the track control a
+ * SETUP appends ("/video", "/trackID=0", ...) name the same stream as the
+ * bare path. */
+static int detect_stream_idx(const rsd_server_t *srv, CharSlice99 uri)
+{
+	if (uri.len > 1 && uri.ptr[uri.len - 1] == '/') {
+		CharSlice99 bare = uri;
+		bare.len--;
+		int idx = detect_stream_idx(srv, bare);
+		if (idx >= 0)
+			return idx;
+	}
+	int idx = resolve_path(srv, uri);
+	if (idx < 0)
+		idx = resolve_path(srv, uri_strip_last(uri));
+	return idx;
+}
+
+/* Whether the reader has cached what this codec's SDP fmtp carries. */
+static bool rsd_params_cached(rsd_ring_ctx_t *rctx)
+{
+	switch (atomic_load_explicit(&rctx->last_codec, memory_order_acquire)) {
+	case 0: /* H.264: sprop-parameter-sets */
+		return atomic_load_explicit(&rctx->sps_len, memory_order_acquire) &&
+		       atomic_load_explicit(&rctx->pps_len, memory_order_acquire);
+	case 1: /* H.265: sprop-vps/sps/pps */
+		return atomic_load_explicit(&rctx->vps_len, memory_order_acquire) &&
+		       atomic_load_explicit(&rctx->sps_len, memory_order_acquire) &&
+		       atomic_load_explicit(&rctx->pps_len, memory_order_acquire);
+	default: /* JPEG: nothing in the SDP to wait for */
+		return true;
+	}
+}
+
+/*
+ * Right after rvd or rsd (re)starts the reader has not seen a keyframe, and
+ * an SDP without sprop-parameter-sets is worse than a late one: go2rtc builds
+ * every MSE init segment from the SDP it connected with, and without
+ * parameter sets it uses a 128x96 placeholder SPS. So the DESCRIBE is parked
+ * (answered by a later pass of the event loop, which never waits) until the
+ * reader has them, or RSD_DESCRIBE_PARAMS_WAIT_US passes and the SDP goes out
+ * with whatever is cached. Runs after authentication, so only an
+ * authenticated client can make the reader ask for an IDR.
+ */
+#define RSD_DESCRIBE_PARAMS_WAIT_US 2000000
+
+static bool rsd_describe_park(rsd_client_t *self, rsd_ring_ctx_t *rctx)
+{
+	if (rsd_params_cached(rctx)) {
+		self->describe_deadline_us = 0;
+		return false;
+	}
+	int64_t now = rss_timestamp_us();
+	if (!self->describe_deadline_us) {
+		self->describe_deadline_us = now + RSD_DESCRIBE_PARAMS_WAIT_US;
+		atomic_store_explicit(&rctx->params_wanted, true, memory_order_release);
+	}
+	if (now < self->describe_deadline_us)
+		return true;
+	RSS_WARN("DESCRIBE stream %d: no parameter sets after %d ms, SDP without them", rctx->idx,
+		 RSD_DESCRIBE_PARAMS_WAIT_US / 1000);
+	self->describe_deadline_us = 0;
+	return false;
+}
+
 static void rsd_client_t_describe(VSelf, Compy_Context *ctx, const Compy_Request *req)
 {
 	VSELF(rsd_client_t);
@@ -307,6 +380,10 @@ static void rsd_client_t_describe(VSelf, Compy_Context *ctx, const Compy_Request
 	 * between our check and any header read, causing a UAF. */
 	rsd_ring_ctx_t *rctx = &self->srv->video[self->stream_idx];
 	bool has_video = rctx->last_width > 0;
+	if (has_video && rsd_describe_park(self, rctx)) {
+		self->describe_retry = true; /* unanswered: the request stays buffered */
+		return;
+	}
 
 	/* RFC 2435 carries dimensions in 8-bit units of 8 pixels: 2040 is
 	 * the widest JPEG the payload format can describe, and compy sends
@@ -605,6 +682,22 @@ static void rsd_client_t_setup(VSelf, Compy_Context *ctx, const Compy_Request *r
 {
 	VSELF(rsd_client_t);
 
+	/* The alias gate lives here as well as in DESCRIBE: a client may open
+	 * with SETUP and never describe anything. */
+	int idx = detect_stream_idx(self->srv, req->start_line.uri);
+	if (idx < 0) {
+		compy_respond(ctx, COMPY_STATUS_NOT_FOUND, "Unknown stream endpoint");
+		return;
+	}
+	if (idx != self->stream_idx) {
+		if (self->video.rtp || self->audio.rtp || self->backchannel) {
+			compy_respond(ctx, COMPY_STATUS_NOT_FOUND,
+				      "Stream endpoint differs from the session's");
+			return;
+		}
+		self->stream_idx = idx;
+	}
+
 	/* Determine stream type from URI */
 	bool is_audio = CharSlice99_primitive_ends_with(req->start_line.uri,
 							CharSlice99_from_str("/audio"));
@@ -638,6 +731,42 @@ static void rsd_client_t_setup(VSelf, Compy_Context *ctx, const Compy_Request *r
 			return;
 		}
 	}
+	/* Everything that can refuse this SETUP is checked before anything the
+	 * client already set up is dropped: a refused request must leave the
+	 * session as it was. */
+	uint16_t cli_rtp = 0, cli_rtcp = 0;
+	if (tcfg.lower != Compy_LowerTransport_TCP) {
+		bool have_ports = false;
+		match(tcfg.client_port)
+		{
+			of(Compy_PortPair_Some, pp)
+			{
+				cli_rtp = pp->rtp_port;
+				cli_rtcp = pp->rtcp_port;
+				have_ports = true;
+			}
+			otherwise
+			{
+			}
+		}
+		if (!have_ports) {
+			compy_respond(ctx, COMPY_STATUS_BAD_REQUEST, "`client_port' not found");
+			return;
+		}
+		if (!compy_sockaddr_ip((const struct sockaddr *)&self->addr)) {
+			compy_respond(ctx, COMPY_STATUS_BAD_REQUEST, "Cannot determine client IP");
+			return;
+		}
+	}
+	if (is_audio && !is_backchannel && !self->srv->has_audio) {
+		compy_respond(ctx, COMPY_STATUS_NOT_FOUND, "Audio not available");
+		return;
+	}
+	if (!is_audio && !is_backchannel && !self->srv->video[self->stream_idx].last_width) {
+		compy_respond(ctx, COMPY_STATUS_NOT_FOUND, "Video not available");
+		return;
+	}
+
 	if (is_backchannel && self->backchannel) {
 		VCALL(DYN(Compy_Backchannel, Compy_Droppable, self->backchannel), drop);
 		self->backchannel = NULL;
@@ -708,31 +837,8 @@ static void rsd_client_t_setup(VSelf, Compy_Context *ctx, const Compy_Request *r
 		}
 	} else {
 		/* UDP */
-		uint16_t cli_rtp = 0, cli_rtcp = 0;
-		bool have_ports = false;
-		match(tcfg.client_port)
-		{
-			of(Compy_PortPair_Some, pp)
-			{
-				cli_rtp = pp->rtp_port;
-				cli_rtcp = pp->rtcp_port;
-				have_ports = true;
-			}
-			otherwise
-			{
-			}
-		}
-		if (!have_ports) {
-			compy_respond(ctx, COMPY_STATUS_BAD_REQUEST, "`client_port' not found");
-			return;
-		}
-
 		const struct sockaddr *sa = (const struct sockaddr *)&self->addr;
 		const void *client_ip = compy_sockaddr_ip(sa);
-		if (!client_ip) {
-			compy_respond(ctx, COMPY_STATUS_BAD_REQUEST, "Cannot determine client IP");
-			return;
-		}
 
 		/* Each track owns its UDP pair -- the backchannel included,
 		 * which once borrowed the video pointers here and clobbered
@@ -887,6 +993,7 @@ static void rsd_client_t_setup(VSelf, Compy_Context *ctx, const Compy_Request *r
 			compy_respond(ctx, COMPY_STATUS_NOT_FOUND, "Video not available");
 			return;
 		}
+		self->video_codec = self->srv->video[self->stream_idx].last_codec;
 		if (self->video_codec == 2 || self->video_codec == 3) {
 			self->video.rtp =
 				Compy_RtpTransport_new(rtp_t, RSD_JPEG_PT, RSD_VIDEO_CLOCK);
@@ -921,10 +1028,19 @@ static void rsd_client_t_setup(VSelf, Compy_Context *ctx, const Compy_Request *r
 static void rsd_client_t_play(VSelf, Compy_Context *ctx, const Compy_Request *req)
 {
 	VSELF(rsd_client_t);
-	(void)req;
 
-	if (!self->video.nal && !self->video.jpeg && !self->audio.rtp) {
+	/* A session may carry only the ONVIF backchannel: with the
+	 * backchannel Require tag, PLAY also starts the client-to-server
+	 * audio, and talk-back clients such as Scrypted's ONVIF intercom
+	 * set up nothing else. */
+	if (!self->video.nal && !self->video.jpeg && !self->audio.rtp && !self->backchannel) {
 		compy_respond(ctx, COMPY_STATUS_METHOD_NOT_VALID_IN_THIS_STATE, "SETUP not done");
+		return;
+	}
+
+	int idx = detect_stream_idx(self->srv, req->start_line.uri);
+	if (idx < 0 || idx != self->stream_idx) {
+		compy_respond(ctx, COMPY_STATUS_NOT_FOUND, "Unknown stream endpoint");
 		return;
 	}
 
@@ -935,64 +1051,33 @@ static void rsd_client_t_play(VSelf, Compy_Context *ctx, const Compy_Request *re
 
 	/* Build RTP-Info header (RFC 2326 Section 12.33).
 	 * Generate random initial RTP timestamps (RFC 3550 §5.1) so clients
-	 * can distinguish "timestamp=0" from "no timestamp".
-	 * Strip userinfo (credentials) from the URI — ffmpeg strips them
-	 * internally and fails to match if they're present in RTP-Info. */
+	 * can distinguish "timestamp=0" from "no timestamp". */
 	{
 		char rtp_info[512];
-		int off = 0;
-
-		/* Strip trailing '/' from base URI */
-		CharSlice99 base = req->start_line.uri;
-		while (base.len > 0 && base.ptr[base.len - 1] == '/')
-			base.len--;
-
-		/* Strip userinfo: rtsp://user:pass@host → rtsp://host */
-		const char *at = NULL;
-		for (size_t i = 0; i < base.len; i++) {
-			if (base.ptr[i] == '@') {
-				at = base.ptr + i;
-				break;
-			}
-			if (base.ptr[i] == '/')
-				break;
-		}
-		char clean_url[512];
-		if (at) {
-			const char *scheme_end = NULL;
-			for (size_t i = 0; i + 2 < base.len; i++) {
-				if (base.ptr[i] == '/' && base.ptr[i + 1] == '/') {
-					scheme_end = base.ptr + i + 2;
-					break;
-				}
-			}
-			if (scheme_end && at > scheme_end) {
-				int slen = (int)(scheme_end - base.ptr);
-				int rlen = (int)(base.len - (at + 1 - base.ptr));
-				snprintf(clean_url, sizeof(clean_url), "%.*s%.*s", slen, base.ptr,
-					 rlen, at + 1);
-				base = CharSlice99_from_str(clean_url);
-			}
-		}
+		rsd_rtp_info_track_t video = {0}, audio = {0};
 
 		if (self->video.rtp) {
 			self->video_ts_rand = (uint32_t)rand();
-			uint16_t vseq = Compy_RtpTransport_get_seq(self->video.rtp);
-			off += snprintf(rtp_info + off, sizeof(rtp_info) - off,
-					"url=%.*s/video;seq=%u;rtptime=%u", (int)base.len, base.ptr,
-					vseq, self->video_ts_rand);
+			video = (rsd_rtp_info_track_t){true,
+						       Compy_RtpTransport_get_seq(self->video.rtp),
+						       self->video_ts_rand};
 		}
 		if (self->audio.rtp) {
 			self->audio_ts_rand = (uint32_t)rand();
-			uint16_t aseq = Compy_RtpTransport_get_seq(self->audio.rtp);
-			if (off > 0)
-				off += snprintf(rtp_info + off, sizeof(rtp_info) - off, ",");
-			off += snprintf(rtp_info + off, sizeof(rtp_info) - off,
-					"url=%.*s/audio;seq=%u;rtptime=%u", (int)base.len, base.ptr,
-					aseq, self->audio_ts_rand);
+			audio = (rsd_rtp_info_track_t){true,
+						       Compy_RtpTransport_get_seq(self->audio.rtp),
+						       self->audio_ts_rand};
 		}
-
-		if (off > 0)
+		int n = rsd_rtp_info_build(rtp_info, sizeof(rtp_info), req->start_line.uri.ptr,
+					   req->start_line.uri.len, &video, &audio);
+		if (n < 0) {
+			RSS_WARN("PLAY refused: a %zu-byte request URI does not fit RTP-Info",
+				 req->start_line.uri.len);
+			compy_respond(ctx, COMPY_STATUS_REQUEST_URI_TOO_LARGE,
+				      "Request-URI Too Large");
+			return;
+		}
+		if (n > 0)
 			compy_header(ctx, COMPY_HEADER_RTP_INFO, "%s", rtp_info);
 	}
 
@@ -1096,9 +1181,16 @@ static Compy_ControlFlow rsd_client_t_before(VSelf, Compy_Context *ctx, const Co
 	VSELF(rsd_client_t);
 
 	if (self->srv->auth) {
-		if (compy_auth_check(self->srv->auth, ctx, req) != 0)
+		bool retry =
+			self->deferred && self->auth_retry_ok && self->auth_retry_cseq == req->cseq;
+		if (!retry && compy_auth_check(self->srv->auth, ctx, req) != 0) {
+			self->auth_retry_ok = false;
 			return Compy_ControlFlow_Break;
+		}
+		self->auth_retry_ok = true;
+		self->auth_retry_cseq = req->cseq;
 	}
+	self->authed = true;
 
 	/* RFC 2326 §12.32: a request whose Require names a feature this
 	 * server cannot honor MUST draw 551 with the unsupported tags in
@@ -1186,18 +1278,191 @@ static void rsd_client_t_drop(VSelf)
 impl(Compy_Droppable, rsd_client_t);
 impl(Compy_Controller, rsd_client_t);
 
+/* ── Connection writer ── */
+
+/* A write that fails or runs out of time leaves the interleaved stream cut
+ * mid-packet, so the connection cannot continue: shut it down. Every thread
+ * blocked on it wakes, and the event loop sees the EOF and reaps the
+ * client. */
+void rsd_client_abort(rsd_client_t *client, bool stalled)
+{
+	if (atomic_exchange(&client->aborted, true))
+		return;
+	char addrstr[INET6_ADDRSTRLEN];
+	const char *who = rss_addr_str(&client->addr, addrstr, sizeof(addrstr));
+	if (stalled)
+		RSS_WARN("client %s:%u not reading for %ds, disconnecting", who,
+			 rss_addr_port(&client->addr), client->srv->send_timeout);
+	else
+		RSS_DEBUG("client %s:%u write failed, disconnecting", who,
+			  rss_addr_port(&client->addr));
+	shutdown(client->fd, SHUT_RDWR);
+}
+
+/* One write call gets send_timeout seconds in total. SO_SNDTIMEO alone is
+ * per syscall, so a peer that opens its window a byte at a time keeps
+ * resetting it and the writer never gives up. */
+static ssize_t rsd_conn_send(rsd_client_t *c, const char *p, size_t len)
+{
+	int64_t deadline = rss_timestamp_us() + (int64_t)c->srv->send_timeout * 1000000;
+	size_t off = 0;
+
+	while (off < len) {
+		ssize_t n = send(c->fd, p + off, len - off, MSG_NOSIGNAL | MSG_DONTWAIT);
+		if (n > 0) {
+			off += (size_t)n;
+			continue;
+		}
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			int64_t left = deadline - rss_timestamp_us();
+			if (left <= 0) {
+				errno = EAGAIN;
+				return -1;
+			}
+			struct pollfd pfd = {.fd = c->fd, .events = POLLOUT};
+			(void)poll(&pfd, 1, (int)((left + 999) / 1000));
+			continue;
+		}
+		return -1;
+	}
+	return (ssize_t)off;
+}
+
+static void rsd_conn_check(rsd_conn_writer_t *self, bool ok, int err)
+{
+	if (!ok)
+		rsd_client_abort(self->client, err == EAGAIN || err == EWOULDBLOCK);
+}
+
+static ssize_t rsd_conn_write(rsd_conn_writer_t *self, const char *p, size_t len)
+{
+	ssize_t n;
+#ifdef COMPY_HAS_TLS
+	if (self->client->tls)
+		n = VCALL(self->inner, write, CharSlice99_new((char *)p, len));
+	else
+#endif
+		n = rsd_conn_send(self->client, p, len);
+	int err = errno;
+	rsd_conn_check(self, n == (ssize_t)len, err);
+	return n;
+}
+
+static ssize_t rsd_conn_writer_t_write(VSelf, CharSlice99 data)
+{
+	VSELF(rsd_conn_writer_t);
+	return rsd_conn_write(self, data.ptr, data.len);
+}
+
+static void rsd_conn_writer_t_lock(VSelf)
+{
+	VSELF(rsd_conn_writer_t);
+#ifdef COMPY_HAS_TLS
+	if (self->client->tls)
+		VCALL(self->inner, lock);
+#else
+	(void)self;
+#endif
+}
+
+static void rsd_conn_writer_t_unlock(VSelf)
+{
+	VSELF(rsd_conn_writer_t);
+#ifdef COMPY_HAS_TLS
+	if (self->client->tls)
+		VCALL(self->inner, unlock);
+#else
+	(void)self;
+#endif
+}
+
+static size_t rsd_conn_writer_t_filled(VSelf)
+{
+	VSELF(rsd_conn_writer_t);
+#ifdef COMPY_HAS_TLS
+	if (self->client->tls)
+		return VCALL(self->inner, filled);
+#else
+	(void)self;
+#endif
+	return 0;
+}
+
+static int rsd_conn_vwritef(rsd_conn_writer_t *self, const char *restrict fmt, va_list ap)
+{
+	char buf[1024];
+	va_list ap2;
+	va_copy(ap2, ap);
+	int n = vsnprintf(buf, sizeof(buf), fmt, ap2);
+	va_end(ap2);
+	if (n < 0)
+		return -1;
+	if ((size_t)n < sizeof(buf))
+		return rsd_conn_write(self, buf, (size_t)n) == n ? n : -1;
+
+	char *big = malloc((size_t)n + 1);
+	if (!big)
+		return -1;
+	vsnprintf(big, (size_t)n + 1, fmt, ap);
+	int rc = rsd_conn_write(self, big, (size_t)n) == n ? n : -1;
+	free(big);
+	return rc;
+}
+
+static int rsd_conn_writer_t_vwritef(VSelf, const char *restrict fmt, va_list ap)
+{
+	VSELF(rsd_conn_writer_t);
+	return rsd_conn_vwritef(self, fmt, ap);
+}
+
+static int rsd_conn_writer_t_writef(VSelf, const char *restrict fmt, ...)
+{
+	VSELF(rsd_conn_writer_t);
+	va_list ap;
+	va_start(ap, fmt);
+	int n = rsd_conn_vwritef(self, fmt, ap);
+	va_end(ap);
+	return n;
+}
+
+impl(Compy_Writer, rsd_conn_writer_t);
+
 /* ── RTSP request parsing and dispatch ── */
 
-void rsd_handle_rtsp_data(rsd_client_t *client, const char *data, size_t len)
+void rsd_conn_writer_init(rsd_client_t *client)
 {
-	/* Handle TCP interleaved frames ($ + channel + 2-byte length + payload).
-	 * These arrive on the same TCP connection as RTSP signaling.
-	 * Advance data/len through all complete frames, then shift recv_buf once. */
-	const char *interleaved_start = data;
-	while (len >= 4 && data[0] == '$') {
+	client->cw.client = client;
+#ifdef COMPY_HAS_TLS
+	if (client->tls)
+		client->cw.inner = compy_tls_writer(client->tls);
+#endif
+}
+
+/* Drop n bytes from the front of the receive buffer */
+static void recv_consume(rsd_client_t *client, size_t n)
+{
+	if (n >= client->recv_len) {
+		client->recv_len = 0;
+		return;
+	}
+	memmove(client->recv_buf, client->recv_buf + n, client->recv_len - n);
+	client->recv_len -= n;
+}
+
+/* Handle the complete TCP interleaved frames ($ + channel + 2-byte length +
+ * payload) at the front of the buffer; they share the connection with RTSP
+ * signaling. */
+static void rsd_handle_interleaved(rsd_client_t *client)
+{
+	size_t off = 0;
+
+	while (client->recv_len - off >= 4 && client->recv_buf[off] == '$') {
+		const char *data = client->recv_buf + off;
 		uint8_t channel = (uint8_t)data[1];
 		uint16_t frame_len = ((uint8_t)data[2] << 8) | (uint8_t)data[3];
-		if (4 + (size_t)frame_len > len)
+		if (4 + (size_t)frame_len > client->recv_len - off)
 			break; /* incomplete frame */
 
 		/* Route incoming RTCP to the correct handler for RR parsing */
@@ -1221,42 +1486,81 @@ void rsd_handle_rtsp_data(rsd_client_t *client, const char *data, size_t len)
 			}
 		}
 
-		size_t consumed = 4 + frame_len;
-		data += consumed;
-		len -= consumed;
+		off += 4 + frame_len;
 	}
-	/* Shift recv_buf once for all consumed interleaved frames */
-	size_t total_consumed = (size_t)(data - interleaved_start);
-	if (total_consumed > 0) {
-		if (total_consumed <= client->recv_len) {
-			memmove(client->recv_buf, client->recv_buf + total_consumed,
-				client->recv_len - total_consumed);
-			client->recv_len -= total_consumed;
-		} else {
-			client->recv_len = 0;
+	recv_consume(client, off);
+}
+
+/* A request the parser rejects can never become valid by waiting for more
+ * bytes: answer 400 and end the connection instead of keeping it until the
+ * buffer fills. */
+static void rsd_reject_request(rsd_client_t *client)
+{
+	static const char resp[] = "RTSP/1.0 400 Bad Request\r\nCSeq: 0\r\n\r\n";
+
+	if (rsd_control_lock(&client->write_lock, client->fd)) {
+		(void)!rsd_conn_write(&client->cw, resp, sizeof(resp) - 1);
+		pthread_mutex_unlock(&client->write_lock);
+	}
+	rsd_client_abort(client, false);
+	client->recv_len = 0;
+}
+
+bool rsd_handle_rtsp_data(rsd_client_t *client)
+{
+	/* Every complete request in the buffer is answered, in order. */
+	for (;;) {
+		rsd_handle_interleaved(client);
+		if (client->recv_len == 0 || client->recv_buf[0] == '$')
+			return true; /* nothing, or a frame still arriving */
+
+		Compy_Request req = Compy_Request_uninit();
+		CharSlice99 input = CharSlice99_new(client->recv_buf, client->recv_len);
+		Compy_ParseResult result = Compy_Request_parse(&req, input);
+
+		if (Compy_ParseResult_is_failure(result)) {
+			rsd_reject_request(client);
+			return true;
 		}
-	}
+		if (!Compy_ParseResult_is_complete(result))
+			return true; /* the rest arrives with the next read */
 
-	if (len == 0)
-		return;
+		size_t consumed = client->recv_len;
+		match(result)
+		{
+			of(Compy_ParseResult_Success, status)
+			{
+				match(*status)
+				{
+					of(Compy_ParseStatus_Complete, offset)
+					{
+						consumed = *offset;
+					}
+					otherwise
+					{
+					}
+				}
+			}
+			otherwise
+			{
+			}
+		}
 
-	/* Try to parse an RTSP request from the buffer */
-	Compy_Request req = Compy_Request_uninit();
-	CharSlice99 input = CharSlice99_new((char *)data, len);
-	Compy_ParseResult result = Compy_Request_parse(&req, input);
-
-	if (Compy_ParseResult_is_complete(result)) {
-		Compy_Writer writer;
-#ifdef COMPY_HAS_TLS
-		if (client->tls)
-			writer = compy_tls_writer(client->tls);
-		else
-#endif
-			writer = compy_fd_writer(&client->fd);
+		Compy_Writer writer = DYN(rsd_conn_writer_t, Compy_Writer, &client->cw);
 		Compy_Controller ctrl = DYN(rsd_client_t, Compy_Controller, client);
-		pthread_mutex_lock(&client->write_lock);
+		if (!rsd_control_lock(&client->write_lock, client->fd)) {
+			atomic_store_explicit(&client->ctl_wanted, true, memory_order_relaxed);
+			return false;
+		}
+		atomic_store_explicit(&client->ctl_wanted, false, memory_order_relaxed);
 		compy_dispatch(writer, ctrl, &req);
 		pthread_mutex_unlock(&client->write_lock);
+		if (client->describe_retry) {
+			client->describe_retry = false;
+			return false;
+		}
+		/* req points into the buffer: it is dead from here */
+		recv_consume(client, consumed);
 
 		/* Apply deferred PLAY — now that write_lock is released,
 		 * we can safely take clients_lock (matching the lock order
@@ -1293,37 +1597,5 @@ void rsd_handle_rtsp_data(rsd_client_t *client, const char *data, size_t len)
 				RSS_DEBUG("client PLAY (IDR requested)");
 			}
 		}
-
-		/* Extract consumed byte count */
-		size_t consumed = len;
-		match(result)
-		{
-			of(Compy_ParseResult_Success, status)
-			{
-				match(*status)
-				{
-					of(Compy_ParseStatus_Complete, offset)
-					{
-						consumed = *offset;
-					}
-					otherwise
-					{
-					}
-				}
-			}
-			otherwise
-			{
-			}
-		}
-
-		/* Remove parsed bytes from buffer */
-		if (consumed < client->recv_len) {
-			memmove(client->recv_buf, client->recv_buf + consumed,
-				client->recv_len - consumed);
-			client->recv_len -= consumed;
-		} else {
-			client->recv_len = 0;
-		}
 	}
-	/* If incomplete, data stays in recv_buf for next read */
 }

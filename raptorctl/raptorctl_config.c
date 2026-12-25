@@ -17,17 +17,25 @@ static const char *find_daemon_for_section(const char *section)
 		const char *section;
 		const char *daemon;
 	} map[] = {
-		{"sensor", "rvd"},     {"stream0", "rvd"},    {"stream1", "rvd"},
-		{"jpeg", "rvd"},       {"ring", "rvd"},	      {"audio", "rad"},
-		{"rtsp", "rsd"},       {"http", "rhd"},	      {"osd", "rod"},
-		{"ircut", "ric"},      {"recording", "rmr"},  {"motion", "rmd"},
-		{"webrtc", "rwd"},     {"webtorrent", "rwd"}, {"webcam", "rwc"},
-		{"filesource", "rfs"}, {"log", "rvd"},	      {NULL, NULL},
+		{"sensor", "rvd"},     {"stream0", "rvd"},   {"stream1", "rvd"},
+		{"jpeg", "rvd"},       {"ring", "rvd"},	     {"audio", "rad"},
+		{"rtsp", "rsd"},       {"http", "rhd"},	     {"osd", "rod"},
+		{"ircut", "ric"},      {"recording", "rmr"}, {"motion", "rmd"},
+		{"telematics", "rtd"}, {"cameras", "rcd"},   {"webrtc", "rwd"},
+		{"webtorrent", "rwd"}, {"webcam", "rwc"},    {"filesource", "rfs"},
+		{"log", "rvd"},	       {"audio2", "rad"},    {"audio3", "rad"},
+		{NULL, NULL},
 	};
 	for (int i = 0; map[i].section; i++) {
 		if (strcmp(section, map[i].section) == 0)
 			return map[i].daemon;
 	}
+	/* [streamN] and [sensorS_streamN]: every video stream is rvd's */
+	const char *p = section;
+	if (strncmp(p, "sensor", 6) == 0 && p[6] >= '0' && p[6] <= '9' && p[7] == '_')
+		p += 8;
+	if (strncmp(p, "stream", 6) == 0 && p[6] >= '0' && p[6] <= '9' && p[7] == '\0')
+		return "rvd";
 	return NULL;
 }
 

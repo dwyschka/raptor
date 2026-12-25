@@ -154,7 +154,7 @@ static void sendq_drain_audio(rsd_client_t *c)
 	pthread_mutex_unlock(&q->lock);
 
 	if (got) {
-		pthread_mutex_lock(&c->write_lock);
+		rsd_send_lock(c);
 		rsd_send_audio_frame(c, audio.codec, audio.data, audio.len, audio.rtp_ts,
 				     audio.capture_us);
 		pthread_mutex_unlock(&c->write_lock);
@@ -216,7 +216,13 @@ static void rsd_send_video_interleaved(rsd_client_t *c, const uint8_t *data, uin
 			};
 		}
 
-		pthread_mutex_lock(&c->write_lock);
+		rsd_send_lock(c);
+		/* SETUP swaps the transports under this lock: what the check at
+		 * the top saw may be gone by now. */
+		if (!c->video.nal) {
+			pthread_mutex_unlock(&c->write_lock);
+			return;
+		}
 		(void)!Compy_NalTransport_send_packet(c->video.nal, Compy_RtpTimestamp_Raw(rtp_ts),
 						      nalu);
 		pthread_mutex_unlock(&c->write_lock);
@@ -235,7 +241,11 @@ static void rsd_send_video_interleaved(rsd_client_t *c, const uint8_t *data, uin
 	 * RTCP sender report projects it to now.  Using the network send time
 	 * here makes every five-second SR expose queue/Wi-Fi latency as a PTS
 	 * correction at the receiver. */
-	pthread_mutex_lock(&c->write_lock);
+	rsd_send_lock(c);
+	if (!c->video.rtp) {
+		pthread_mutex_unlock(&c->write_lock);
+		return;
+	}
 	Compy_RtpTransport_set_clock_reference(c->video.rtp, rtp_ts, (uint64_t)capture_us);
 	if (c->srv->rtcp_sr) {
 		int64_t now = rss_timestamp_us();
@@ -277,7 +287,7 @@ void *rsd_client_send_thread(void *arg)
 				rsd_send_video_interleaved(c, entry.data, entry.len, entry.rtp_ts,
 							   entry.capture_us);
 		} else {
-			pthread_mutex_lock(&c->write_lock);
+			rsd_send_lock(c);
 			rsd_send_audio_frame(c, entry.codec, entry.data, entry.len, entry.rtp_ts,
 					     entry.capture_us);
 			pthread_mutex_unlock(&c->write_lock);
@@ -403,6 +413,15 @@ void *rsd_video_reader_thread(void *arg)
 			RSS_INFO("video reader[%d] reconnected (%s%s%s)", stream_idx,
 				 rctx->ring_name, codec_changed ? ", codec changed" : "",
 				 geometry_changed ? ", resolution changed" : "");
+		}
+
+		/* A DESCRIBE is waiting for parameter sets not cached yet (the
+		 * reader just opened the ring): ask for the keyframe now rather
+		 * than leave it a GOP away. Once per waiting DESCRIBE. */
+		if (atomic_exchange_explicit(&rctx->params_wanted, false, memory_order_acq_rel) &&
+		    atomic_load_explicit(&rctx->sps_len, memory_order_relaxed) == 0) {
+			rss_ring_request_idr(rctx->ring);
+			rsd_idr_recovery_note(&idr_recovery, rss_timestamp_us());
 		}
 
 		int ret = rss_ring_wait(rctx->ring, 100);
@@ -581,6 +600,16 @@ void *rsd_video_reader_thread(void *arg)
 					 stream_idx, (unsigned long long)pre_seq,
 					 (unsigned long long)read_seq, (unsigned long long)skipped);
 				rctx->read_seq = read_seq;
+				/* The skipped frames were references for what
+				 * follows: hold video until the next keyframe. */
+				pthread_mutex_lock(&srv->clients_lock);
+				for (int i = 0; i < srv->client_count; i++) {
+					rsd_client_t *c = srv->clients[i];
+					if (c && c->stream_idx == stream_idx && c->video.playing &&
+					    !c->video.jpeg)
+						c->waiting_keyframe = true;
+				}
+				pthread_mutex_unlock(&srv->clients_lock);
 				rsd_maybe_request_idr(rctx->ring, &idr_recovery);
 				break;
 			}
@@ -704,7 +733,11 @@ static void rsd_send_jpeg_frame(rsd_client_t *c, const uint8_t *data, uint32_t l
 	if (!c->video.jpeg || !c->video.playing)
 		return;
 
-	pthread_mutex_lock(&c->write_lock);
+	rsd_send_lock(c);
+	if (!c->video.jpeg || !c->video.rtp) {
+		pthread_mutex_unlock(&c->write_lock);
+		return;
+	}
 	(void)!Compy_JpegTransport_send_frame(c->video.jpeg, Compy_RtpTimestamp_Raw(rtp_ts),
 					      U8Slice99_new((uint8_t *)data, len));
 	Compy_RtpTransport_set_clock_reference(c->video.rtp, rtp_ts, (uint64_t)capture_us);

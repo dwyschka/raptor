@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include <cJSON.h>
 
@@ -112,8 +113,14 @@ static const struct cmd_arg args_privacy[] = {{"value", A_STR}, {"channel", A_IN
 static const struct cmd_arg args_rc_mode[] = {
 	{"channel", A_INT}, {"mode", A_STR}, {"bitrate", A_INT}, {NULL, A_END}};
 
+/* g_gain appends after b_gain rather than taking blue's place: `set-wb
+ * <mode> <r> <b>` is the form already in use everywhere. */
 static const struct cmd_arg args_wb[] = {
-	{"mode", A_STR}, {"r_gain", A_INT}, {"b_gain", A_INT}, {NULL, A_END}};
+	{"mode", A_STR}, {"r_gain", A_INT}, {"b_gain", A_INT}, {"g_gain", A_INT}, {NULL, A_END}};
+
+/* The AWB RGB channel offset: a post-AWB trim, not white balance. */
+static const struct cmd_arg args_coefft[] = {
+	{"r_coefft", A_INT}, {"g_coefft", A_INT}, {"b_coefft", A_INT}, {NULL, A_END}};
 
 static const struct cmd_arg args_position[] = {
 	{"element", A_STR}, {"pos", A_STR}, {"stream", A_INT}, {NULL, A_END}};
@@ -158,6 +165,7 @@ static const struct cmd_def cmd_table[] = {
 	{"set-sensor-fps", NULL, 1, args_val},
 	{"get-sensor-fps", NULL, 0, args_none},
 	{"timelapse-set", NULL, 2, args_key_val},
+	{"lock", NULL, 0, args_val},
 	{"set-h264-trans", NULL, 2, args_ch_val},
 
 	/* Video encoder: multi-arg set commands */
@@ -222,6 +230,7 @@ static const struct cmd_def cmd_table[] = {
 	/* IRcut */
 	{"mode", NULL, 1, args_val_str},
 	{"isp-mode", NULL, 1, args_val_str},
+	{"set-running-mode", NULL, 1, args_val_str},
 	{"ircut", NULL, 1, args_val_str},
 	{"ir850", NULL, 1, args_val_str},
 	{"ir940", NULL, 1, args_val_str},
@@ -236,6 +245,9 @@ static const struct cmd_def cmd_table[] = {
 	{"set-font-size", NULL, 1, args_val},
 	{"set-stroke-size", NULL, 1, args_val},
 	{"set-time-format", NULL, 1, args_val_str},
+	{"set-speed-unit", NULL, 1, args_val_str},
+	{"set-impact-g", NULL, 1, args_val_str},
+	{"reconnect", NULL, 0, args_val},
 	{"set-url", NULL, 1, args_val_str},
 	{"set-backchannel-codecs", NULL, 1, args_val_str},
 	{"set-position", NULL, 2, args_position},
@@ -257,6 +269,8 @@ static const struct cmd_def cmd_table[] = {
 
 	/* White balance */
 	{"set-wb", NULL, 1, args_wb},
+	{"get-rgb-coefft", NULL, 0, args_none},
+	{"set-rgb-coefft", NULL, 1, args_coefft},
 
 	/* Sentinel */
 	{NULL, NULL, 0, NULL},
@@ -523,7 +537,16 @@ int build_generic_set(const char *cmd, int argc, char **argv, char *json, int js
 	cJSON *j = jcmd(cmd);
 	if (!j)
 		return -1;
-	jadd_i(j, "value", val_arg);
+	/* A number goes as a number. Anything else -- "auto", which hands an
+	 * image knob back to the tuning, or a typo -- goes as a word for rvd to
+	 * accept or refuse: through strtol it arrived as 0, a valid and very
+	 * different request. */
+	char *end;
+	(void)strtol(val_arg, &end, 10);
+	if (*val_arg && !*end)
+		jadd_i(j, "value", val_arg);
+	else
+		jadd_s(j, "value", val_arg);
 	if (sensor_idx >= 0)
 		cJSON_AddNumberToObject(j, "sensor", (double)sensor_idx);
 	jstr(j, json, json_size);

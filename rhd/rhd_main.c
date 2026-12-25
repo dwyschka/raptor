@@ -19,6 +19,7 @@
 #include <time.h>
 #include <sys/socket.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <poll.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -54,6 +55,13 @@ static uint64_t jpeg_frame_utc(rss_ring_t *ring, const rss_ring_slot_t *meta)
 static const char *jpeg_ring_names[RHD_MAX_JPEG] = {"jpeg0",	"jpeg1",    "s1_jpeg0",
 						    "s1_jpeg1", "s2_jpeg0", "s2_jpeg1"};
 
+static int64_t rhd_now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 /*
  * Open a JPEG ring slot and size the shared frame buffers for it.
  * Rings come and go with encoder idle management, so every consumer
@@ -73,6 +81,7 @@ static rss_ring_t *jpeg_ring_open_slot(rhd_server_t *srv, int j)
 	rss_ring_check_version(ring, jpeg_ring_names[j]);
 	srv->jpeg_rings[j] = ring;
 	srv->jpeg_read_seqs[j] = 0;
+	srv->jpeg_last_frame_ms[j] = rhd_now_ms();
 
 	uint32_t mfs = rss_ring_max_frame_size(ring);
 	uint32_t cap = mfs + RSS_JPEG_EXIF_MAX + RSS_JPEG_SIG_SEGMENT;
@@ -102,6 +111,55 @@ static rss_ring_t *jpeg_ring_open_slot(rhd_server_t *srv, int j)
 	RSS_TRACE("jpeg ring open (%s, %u byte frames)", jpeg_ring_names[j], mfs);
 	return ring;
 }
+
+/*
+ * Release a ring's demand, if held, and close it. The counters that track
+ * a ring's liveness live on the main loop's stack, so each caller resets
+ * its own beside the call.
+ */
+static void jpeg_ring_close_slot(rhd_server_t *srv, int j, bool *acquired)
+{
+	if (*acquired) {
+		rss_ring_release(srv->jpeg_rings[j]);
+		*acquired = false;
+	}
+	rss_ring_close(srv->jpeg_rings[j]);
+	srv->jpeg_rings[j] = NULL;
+}
+
+/*
+ * Ask whether this is still the ring we opened, and swap it for its
+ * successor if it is not.
+ *
+ * A restarted producer unlinks the name and creates a new file, leaving
+ * this handle on an orphan whose write_seq and incarnation are both
+ * frozen -- so a read returns EAGAIN rather than overflow, the restart
+ * signal a consumer is supposed to watch cannot fire, and nothing but
+ * the file's identity can tell the orphan from a ring that is merely
+ * quiet. rss_ring_stale() compares the inode we mapped against the one
+ * the name resolves to now, which is the question that survives.
+ */
+static bool jpeg_ring_recycle_if_stale(rhd_server_t *srv, int j, bool *acquired, bool wanted,
+				       int *idle, uint64_t *last_ws)
+{
+	if (!srv->jpeg_rings[j] || !rss_ring_stale(srv->jpeg_rings[j]))
+		return false;
+
+	RSS_DEBUG("jpeg ring replaced by a new producer, reopening (%s)", jpeg_ring_names[j]);
+	jpeg_ring_close_slot(srv, j, acquired);
+	*idle = 0;
+	*last_ws = 0;
+
+	if (jpeg_ring_open_slot(srv, j) && wanted) {
+		rss_ring_acquire(srv->jpeg_rings[j]);
+		*acquired = true;
+	}
+	return true;
+}
+
+/* How long a ring that owes a frame may stay quiet before its identity is
+ * worth a syscall. Longer than any frame interval rhd serves. */
+#define JPEG_QUIET_MS 1500
 
 /*
  * Park a /snap request. Demand on the ring is not signalled here: the main
@@ -137,7 +195,7 @@ static bool handle_snapshot(rhd_client_t *c, int stream, rss_ring_t *ring)
 
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
-	c->snap_deadline = ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + RHD_SNAP_TIMEOUT_MS;
+	c->snap_deadline = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + RHD_SNAP_TIMEOUT_MS;
 
 	return true; /* the main loop completes it or times it out */
 }
@@ -271,6 +329,10 @@ static void *rhd_client_send_thread(void *arg)
 
 static void rhd_start_send_thread(rhd_client_t *c)
 {
+	/* One per client: a second init would reset a queue the first thread
+	 * is waiting on, and only the last thread is joined */
+	if (c->send_thread_running)
+		return;
 	if (rhd_sendq_init(&c->sendq) != 0)
 		return;
 	pthread_attr_t sa;
@@ -292,6 +354,8 @@ static void remove_client(rhd_server_t *srv, int idx)
 	char addrstr[INET6_ADDRSTRLEN];
 	RSS_INFO("client %s:%u disconnected%s", client_addr_str(&c->addr, addrstr, sizeof(addrstr)),
 		 client_port(&c->addr), c->is_mjpeg ? " (mjpeg)" : "");
+
+	rhd_tls_handshake_abort(c);
 
 	/* Stop send thread before closing fd/TLS */
 	if (c->send_thread_running) {
@@ -315,6 +379,34 @@ static void remove_client(rhd_server_t *srv, int idx)
 	srv->clients[idx] = srv->clients[--srv->client_count];
 }
 
+static int client_watch(rhd_server_t *srv, rhd_client_t *c)
+{
+	struct epoll_event cev = {.events = EPOLLIN, .data.fd = c->fd};
+	if (epoll_ctl(srv->epoll_fd, EPOLL_CTL_ADD, c->fd, &cev) < 0) {
+		RSS_ERROR("epoll_ctl add client fd: %s", strerror(errno));
+		return -1;
+	}
+	return 0;
+}
+
+/* Take over the clients whose TLS handshake has ended, and drop the failed ones */
+static void tls_handshakes_poll(rhd_server_t *srv)
+{
+	for (int i = srv->client_count - 1; i >= 0; i--) {
+		rhd_client_t *c = srv->clients[i];
+		if (!c->hs_running)
+			continue;
+		int st = rhd_tls_handshake_poll(c);
+		if (st == 0)
+			continue;
+		if (st < 0 || client_watch(srv, c) < 0) {
+			remove_client(srv, i);
+			continue;
+		}
+		c->recv_start = rhd_now_ms();
+	}
+}
+
 /*
  * Complete every parked snapshot that has a frame waiting, and fail the ones
  * that ran out of time. Runs once per main-loop pass, after ring demand has
@@ -324,7 +416,7 @@ static void snap_poll(rhd_server_t *srv)
 {
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
-	int64_t now = ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+	int64_t now = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 
 	for (int i = srv->client_count - 1; i >= 0; i--) {
 		rhd_client_t *c = srv->clients[i];
@@ -349,6 +441,9 @@ static void snap_poll(rhd_server_t *srv)
 		int ret = srv->snap_buf ? rss_ring_read(ring, &c->snap_seq, srv->snap_buf,
 							srv->snap_buf_size, &len, &meta)
 					: -1;
+
+		if (ret == 0)
+			srv->jpeg_last_frame_ms[c->snap_stream] = now;
 
 		/* Lapped by the writer: resync onto the newest frame and retry. */
 		if (ret == RSS_EOVERFLOW) {
@@ -599,6 +694,16 @@ static int server_init(rhd_server_t *srv)
 	if (epoll_ctl(srv->epoll_fd, EPOLL_CTL_ADD, srv->listen_fd, &ev) < 0)
 		RSS_ERROR("epoll_ctl add listen_fd: %s", strerror(errno));
 
+	/* A TLS handshake thread that ends wakes the loop to take the client over */
+	srv->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (srv->wake_fd < 0) {
+		RSS_FATAL("eventfd: %s", strerror(errno));
+		return -1;
+	}
+	ev = (struct epoll_event){.events = EPOLLIN, .data.fd = srv->wake_fd};
+	if (epoll_ctl(srv->epoll_fd, EPOLL_CTL_ADD, srv->wake_fd, &ev) < 0)
+		RSS_ERROR("epoll_ctl add wake_fd: %s", strerror(errno));
+
 	/* Control socket */
 	rss_mkdir_p(RSS_RUN_DIR);
 	srv->ctrl = rss_ctrl_listen(RSS_RUN_DIR "/rhd.sock");
@@ -714,6 +819,8 @@ static void server_run(rhd_server_t *srv)
 							    &srv->jpeg_read_seqs[j], srv->frame_buf,
 							    srv->frame_buf_size, &len, &meta);
 				}
+				if (ret == 0)
+					srv->jpeg_last_frame_ms[j] = rhd_now_ms();
 				if (ret == 0 && len >= 2 && srv->frame_buf[0] == 0xFF &&
 				    srv->frame_buf[1] == 0xD8) {
 					if (srv->exif_timestamp) {
@@ -726,6 +833,28 @@ static void server_run(rhd_server_t *srv)
 					stream_mjpeg_frame(srv, j, srv->frame_buf, len);
 				}
 			}
+		}
+
+		/*
+		 * A ring someone is waiting on that has produced nothing for
+		 * longer than a frame interval gets asked whether its producer
+		 * has been replaced. The periodic sweep below asks the same
+		 * question, but only every twentieth pass: twenty seconds is
+		 * nothing to a recording and an age to someone watching the
+		 * preview they just changed.
+		 */
+		int64_t quiet_now = rhd_now_ms();
+		for (int j = 0; j < RHD_MAX_JPEG; j++) {
+			if (!srv->jpeg_rings[j] || !ring_wanted[j])
+				continue;
+			if (quiet_now - srv->jpeg_last_frame_ms[j] < JPEG_QUIET_MS)
+				continue;
+			/* Merely idle is the usual answer. Restart the clock
+			 * either way, so the question costs one shm_open per
+			 * quiet interval rather than one per pass. */
+			srv->jpeg_last_frame_ms[j] = quiet_now;
+			jpeg_ring_recycle_if_stale(srv, j, &ring_acquired[j], ring_wanted[j],
+						   &jpeg_idle[j], &jpeg_last_ws[j]);
 		}
 
 		snap_poll(srv);
@@ -812,6 +941,13 @@ static void server_run(rhd_server_t *srv)
 				continue;
 			}
 
+			if (fd == srv->wake_fd) {
+				uint64_t n;
+				if (read(srv->wake_fd, &n, sizeof(n)) < 0 && errno != EAGAIN)
+					RSS_DEBUG("wake_fd read: %s", strerror(errno));
+				continue;
+			}
+
 			if (fd == srv->listen_fd) {
 				/* Accept new client */
 				struct sockaddr_storage sa;
@@ -819,6 +955,24 @@ static void server_run(rhd_server_t *srv)
 				int cfd = accept(srv->listen_fd, (struct sockaddr *)&sa, &salen);
 				if (cfd < 0)
 					continue;
+
+				if (srv->client_count >= srv->max_clients) {
+					int idle = rhd_evict_candidate(
+						srv->clients, srv->client_count, rhd_now_ms());
+					if (idle >= 0) {
+						char addrstr[INET6_ADDRSTRLEN];
+						rhd_client_t *ic = srv->clients[idle];
+						RSS_WARN(
+							"evicted %s:%u (no request in %lld ms) for "
+							"a "
+							"new connection",
+							client_addr_str(&ic->addr, addrstr,
+									sizeof(addrstr)),
+							client_port(&ic->addr),
+							(long long)(rhd_now_ms() - ic->recv_start));
+						remove_client(srv, idle);
+					}
+				}
 
 				if (srv->client_count >= srv->max_clients) {
 					char addrstr[INET6_ADDRSTRLEN];
@@ -861,13 +1015,16 @@ static void server_run(rhd_server_t *srv)
 					 client_addr_str(&sa, addrstr, sizeof(addrstr)),
 					 client_port(&sa), srv->client_count, srv->max_clients);
 
-				struct epoll_event cev = {.events = EPOLLIN, .data.fd = cfd};
-				if (epoll_ctl(srv->epoll_fd, EPOLL_CTL_ADD, cfd, &cev) < 0) {
-					RSS_ERROR("epoll_ctl add client fd: %s", strerror(errno));
-					srv->client_count--;
-					free(c);
-					close(cfd);
+#ifdef RSS_HAS_TLS
+				if (srv->tls) {
+					/* Joins the epoll set when its handshake is done */
+					if (rhd_tls_handshake_start(c, srv->wake_fd) < 0)
+						remove_client(srv, srv->client_count - 1);
+					continue;
 				}
+#endif
+				if (client_watch(srv, c) < 0)
+					remove_client(srv, srv->client_count - 1);
 				continue;
 			}
 
@@ -886,7 +1043,7 @@ static void server_run(rhd_server_t *srv)
 			/* Async send in progress — drain via EPOLLOUT */
 			if (c->send_buf && (events[i].events & EPOLLOUT)) {
 				uint32_t remain = c->send_len - c->send_off;
-				ssize_t nw = rhd_write(c, c->send_buf + c->send_off, remain);
+				ssize_t nw = rhd_write_nb(c, c->send_buf + c->send_off, remain);
 				if (nw > 0) {
 					c->send_off += (uint32_t)nw;
 					if (c->send_off >= c->send_len) {
@@ -899,6 +1056,14 @@ static void server_run(rhd_server_t *srv)
 				continue;
 			}
 
+			/* A streaming client has had its one request. What it sends
+			 * now is read to notice a disconnect and thrown away: left
+			 * in the buffer, the old request would run again with every
+			 * byte that arrives. */
+			bool streaming = rhd_client_streaming(c);
+			if (streaming)
+				c->recv_len = 0;
+
 			size_t space = sizeof(c->recv_buf) - c->recv_len - 1;
 			if (space == 0) {
 				/* Request too large — reject */
@@ -906,7 +1071,8 @@ static void server_run(rhd_server_t *srv)
 				remove_client(srv, ci);
 				continue;
 			}
-			ssize_t nr = rhd_read(c, c->recv_buf + c->recv_len, space);
+			ssize_t nr = streaming ? rhd_read_raw(c, c->recv_buf, space)
+					       : rhd_read(c, c->recv_buf + c->recv_len, space);
 			if (nr <= 0) {
 				remove_client(srv, ci);
 				continue;
@@ -922,7 +1088,7 @@ static void server_run(rhd_server_t *srv)
 			 * pipelined request that cannot be answered or noise, and
 			 * acting on it would re-park with a new deadline.
 			 */
-			if (strstr(c->recv_buf, "\r\n\r\n") && !c->snap_pending) {
+			if (!streaming && strstr(c->recv_buf, "\r\n\r\n") && !c->snap_pending) {
 				handle_request(srv, c);
 				/* Close non-streaming, non-async connections. A
 				 * parked snapshot has neither a send buffer nor a
@@ -933,11 +1099,13 @@ static void server_run(rhd_server_t *srv)
 			}
 		}
 
+		tls_handshakes_poll(srv);
+
 		/* Reap stalled async sends and clients still owing a request */
 		{
 			struct timespec ts;
 			clock_gettime(CLOCK_MONOTONIC, &ts);
-			int64_t now = ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+			int64_t now = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 			for (int i = srv->client_count - 1; i >= 0; i--) {
 				rhd_client_t *c = srv->clients[i];
 				if (c->send_buf && (now - c->send_start) > RHD_SEND_TIMEOUT_MS) {
@@ -969,28 +1137,12 @@ static void server_run(rhd_server_t *srv)
 		if (++jpeg_reconnect_tick >= 20) {
 			jpeg_reconnect_tick = 0;
 			for (int j = 0; j < RHD_MAX_JPEG; j++) {
-				/*
-				 * A restarted producer unlinks the name and creates a
-				 * new file, leaving this handle on an orphan whose
-				 * write_seq and incarnation are both frozen -- so
-				 * neither a read nor the idle counter below can tell
-				 * it from a ring that is merely quiet, and only the
-				 * file's identity can. Closing here falls into the
-				 * reopen below, in this same pass.
-				 */
-				if (srv->jpeg_rings[j] && rss_ring_stale(srv->jpeg_rings[j])) {
-					RSS_DEBUG("jpeg ring replaced by a new producer, "
-						  "reopening (%s)",
-						  jpeg_ring_names[j]);
-					if (ring_acquired[j]) {
-						rss_ring_release(srv->jpeg_rings[j]);
-						ring_acquired[j] = false;
-					}
-					rss_ring_close(srv->jpeg_rings[j]);
-					srv->jpeg_rings[j] = NULL;
-					jpeg_idle[j] = 0;
-					jpeg_last_ws[j] = 0;
-				}
+				/* Catches a ring nobody is waiting on, which the
+				 * prompt check above skips. */
+				if (jpeg_ring_recycle_if_stale(srv, j, &ring_acquired[j],
+							       ring_wanted[j], &jpeg_idle[j],
+							       &jpeg_last_ws[j]))
+					continue;
 
 				if (!srv->jpeg_rings[j]) {
 					if (jpeg_ring_open_slot(srv, j) && ring_wanted[j]) {
@@ -1022,12 +1174,7 @@ static void server_run(rhd_server_t *srv)
 				    !snap_waiting_on(srv, j)) { /* ~20s (10 ticks * 2s/tick) */
 					RSS_TRACE("jpeg ring idle, closing (%s)",
 						  jpeg_ring_names[j]);
-					if (ring_acquired[j]) {
-						rss_ring_release(srv->jpeg_rings[j]);
-						ring_acquired[j] = false;
-					}
-					rss_ring_close(srv->jpeg_rings[j]);
-					srv->jpeg_rings[j] = NULL;
+					jpeg_ring_close_slot(srv, j, &ring_acquired[j]);
 					jpeg_idle[j] = 0;
 				}
 			}
@@ -1053,6 +1200,7 @@ static void server_run(rhd_server_t *srv)
 		rss_ctrl_destroy(srv->ctrl);
 	close(srv->listen_fd);
 	close(srv->epoll_fd);
+	close(srv->wake_fd);
 }
 
 /* ── Entry point ── */
@@ -1113,14 +1261,24 @@ int main(int argc, char **argv)
 		const char *key =
 			rss_config_get_str(ctx.cfg, "http", "key", "/etc/ssl/private/uhttpd.key");
 		srv.tls = rss_tls_init(cert, key);
-		if (srv.tls)
-			RSS_INFO("HTTPS enabled");
-		else
-			RSS_WARN("HTTPS init failed, falling back to HTTP");
+		if (!srv.tls) {
+			/* Plaintext on a port meant for HTTPS would expose the
+			 * Basic-auth password and every image */
+			RSS_FATAL("https = true but cert/key not usable (cert=%s, key=%s); "
+				  "refusing to serve HTTP in the clear",
+				  cert, key);
+			ret = 1;
+			goto cleanup;
+		}
+		RSS_INFO("HTTPS enabled");
 	}
 #else
-	if (rss_config_get_bool(ctx.cfg, "http", "https", false))
-		RSS_WARN("config requests https but rhd was built without TLS; serving plain HTTP");
+	if (rss_config_get_bool(ctx.cfg, "http", "https", false)) {
+		RSS_FATAL("https = true but rhd was built without TLS; "
+			  "refusing to serve HTTP in the clear");
+		ret = 1;
+		goto cleanup;
+	}
 	if (http_user[0])
 		RSS_WARN("HTTP Basic auth without TLS -- credentials sent in plaintext");
 #endif
@@ -1139,5 +1297,5 @@ cleanup:
 #endif
 	rss_config_free(ctx.cfg);
 	rss_daemon_cleanup("rhd");
-	return 0;
+	return ret;
 }

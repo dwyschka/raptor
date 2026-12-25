@@ -6,7 +6,8 @@
 #   make clean
 #
 # Required:
-#   PLATFORM       - Target SoC: T10, T20, T21, T23, T30, T31, T32, T33, T40, T41, A1
+#   PLATFORM       - Target SoC: T10, T20, T21, T23, T30, T31, T32, T33, T40, T41, A1, NA51055,
+#                    INFINITY6C
 #   CROSS_COMPILE  - Cross-compiler prefix
 
 ifeq ($(filter clean distclean build,$(MAKECMDGOALS)),)
@@ -79,7 +80,7 @@ endif
 ifeq ($(AAC),1)
 CFLAGS += -DRAPTOR_AAC
 LDFLAGS_AAC_ENC := -lfaac
-LDFLAGS_AAC_DEC := -lhelix-aac
+LDFLAGS_AAC_DEC := -lfaad3
 endif
 
 ifeq ($(MP3),1)
@@ -175,13 +176,22 @@ LINK_STDCXX := -lstdc++
 endif
 
 # System libs for HAL-linked daemons
+ifeq ($(PLATFORM),NA51055)
+LDFLAGS_HAL := $(LDFLAGS_SYSROOT) -lvendor_isp -lhdal -lpthread -lrt -lm -ldl -latomic
+else ifeq ($(PLATFORM),INFINITY6C)
+# SigmaStar: the HAL reaches the MI libraries through dlopen; no vendor library is linked.
+LDFLAGS_HAL := $(LDFLAGS_SYSROOT) -lpthread -lrt -lm -ldl -latomic
+else
 # Shim must come BEFORE Ingenic SDK libs — symbols must be resolved first.
 LDFLAGS_HAL := $(LDFLAGS_SYSROOT) $(SHIM_LIB) -limp -lalog -lpthread -lrt -lm -ldl -latomic
+endif
 
-# IVS detection libs
+# IVS detection libs. JZDL_LIBS= (empty) when the hal runs JZDL models itself
+# (raptor-hal built with OJZDL=1): no libjzdl.m.so, no libstdc++.
+JZDL_LIBS ?= -ljzdl.m $(LINK_STDCXX)
 ifeq ($(IVS_DETECT),1)
 CFLAGS += -DIVS_DETECT
-LDFLAGS_HAL += -ljzdl.m $(LINK_STDCXX)
+LDFLAGS_HAL += $(JZDL_LIBS)
 ifeq ($(PERSONDET),1)
 CFLAGS += -DPERSONDET
 LDFLAGS_HAL += -lpersonDet_inf -ljzdl -Wl,--no-as-needed -lmxu_core -lmxu_imgproc -lmxu_merge -lmxu_video -Wl,--as-needed
@@ -213,7 +223,7 @@ LIVE555_LIBS ?= $(LIVE555_SYSROOT)/usr/lib/libliveMedia.a \
                 $(LIVE555_SYSROOT)/usr/lib/libUsageEnvironment.a
 
 # Targets
-DAEMONS := rvd rsd rad rhd rod ric rmr rmd rwd rwc rfs rpd rsp rsr rsd-555
+DAEMONS := rvd rsd rad rhd rod ric rmr rmd rtd rcd rwd rwc rfs rpd rsp rsr rsd-555
 TOOLS   := raptorctl ringdump rac rlatency rverify
 
 .PHONY: all clean libs $(DAEMONS) $(TOOLS) install
@@ -253,6 +263,7 @@ build-raptor-hal:
 	@echo "  BUILD   raptor-hal"
 	$(Q)$(MAKE) -C $(HAL_DIR) PLATFORM=$(PLATFORM) CROSS_COMPILE=$(CROSS_COMPILE) \
 		$(if $(DEBUG),DEBUG=1,) \
+		$(if $(HDAL_INCLUDE),HDAL_INCLUDE=$(HDAL_INCLUDE),) \
 		$(if $(filter 1,$(V4L2_OPENIMP)),V4L2_OPENIMP=1,)
 
 $(LIB_HAL_VIDEO_FILE) $(LIB_HAL_AUDIO_FILE): build-raptor-hal
@@ -338,6 +349,18 @@ rmd: $(LIB_IPC_FILE) $(LIB_COMMON_FILE) $(RSS_BUILD_OBJ)
 		LIBS="$(LIB_COMMON) $(LIB_IPC) $(RSS_BUILD_LIBS)" \
 		LDFLAGS="$(LDFLAGS)" Q="$(Q)"
 
+rtd: $(LIB_IPC_FILE) $(LIB_COMMON_FILE) $(RSS_BUILD_OBJ)
+	@echo "  BUILD   rtd"
+	$(Q)$(MAKE) -C rtd CC="$(CC)" CFLAGS="$(CFLAGS)" \
+		LIBS="$(LIB_COMMON) $(LIB_IPC) $(RSS_BUILD_LIBS)" \
+		LDFLAGS="$(LDFLAGS)" Q="$(Q)"
+
+rcd: $(LIB_IPC_FILE) $(LIB_COMMON_FILE) $(RSS_BUILD_OBJ)
+	@echo "  BUILD   rcd"
+	$(Q)$(MAKE) -C rcd CC="$(CC)" CFLAGS="$(CFLAGS)" \
+		LIBS="$(LIB_COMMON) $(LIB_IPC) $(RSS_BUILD_LIBS)" \
+		LDFLAGS="$(LDFLAGS)" Q="$(Q)"
+
 rwd: $(LIB_IPC_FILE) $(LIB_COMMON_FILE) $(LIB_COMPY_FILE) $(RSS_TLS_OBJ) $(RSS_BUILD_OBJ)
 	@echo "  BUILD   rwd"
 	$(Q)$(MAKE) -C rwd CC="$(CC)" CFLAGS="$(CFLAGS) $(COMPY_CFLAGS) -DMBEDTLS_ALLOW_PRIVATE_ACCESS -DRSS_HAS_TLS" \
@@ -357,7 +380,7 @@ rfs: $(LIB_IPC_FILE) $(LIB_COMMON_FILE) $(RSS_BUILD_OBJ)
 	$(Q)$(MAKE) -C rfs CC="$(CC)" \
 		CFLAGS="$(CFLAGS) -I$(CURDIR)/rad -I$(LIBMOV_DIR)/include -I$(LIBMOV_DIR)/source" \
 		LIBS="$(LIB_COMMON) $(LIB_IPC) $(RSS_BUILD_LIBS)" \
-		LDFLAGS="$(LDFLAGS) $(LDFLAGS_AAC_ENC) $(LDFLAGS_OPUS) $(LDFLAGS_MP3) $(LDFLAGS_AAC_DEC)" \
+		LDFLAGS="$(LDFLAGS) $(LDFLAGS_AAC_ENC) $(LDFLAGS_OPUS) $(LDFLAGS_MP3)" \
 		RAD_DIR="$(CURDIR)/rad" LIBMOV_DIR="$(LIBMOV_DIR)" Q="$(Q)"
 
 # AAC is talkback only: without it rpd still forwards video and the
@@ -420,10 +443,10 @@ rlatency:
 	$(Q)$(MAKE) -C rlatency CC="$(CC)" CFLAGS="$(CFLAGS)" \
 		LDFLAGS="$(LDFLAGS)" Q="$(Q)"
 
-rverify: $(LIB_COMMON_FILE)
+rverify: $(LIB_IPC_FILE) $(LIB_COMMON_FILE)
 	@echo "  BUILD   rverify"
 	$(Q)$(MAKE) -C rverify CC="$(CC)" CFLAGS="$(CFLAGS)" \
-		LIBS="$(LIB_COMMON)" LDFLAGS="$(LDFLAGS)" Q="$(Q)"
+		LIBS="$(LIB_COMMON) $(LIB_IPC)" LDFLAGS="$(LDFLAGS)" Q="$(Q)"
 
 # -- Collect binaries --
 

@@ -12,6 +12,9 @@ touches is ours:
   - /sys/class/gpio/gpioN  -> pre-created files on a tmpfs. gpio_export()
     sees direction already present and takes the already-exported path, so
     every actuation is a plain file write we can watch with inotify.
+  - /sys/class/pwm/pwmchip0/pwmN -> the same trick for IR banks on a PWM
+    output: pwm_park() sees pwmN/period and skips the export, and every
+    period, duty_cycle and enable write is a watched file write.
   - /dev/ingenic_adc_aux_N -> only for the ADC scenario, via the LD_PRELOAD
     shim (ric_adc_shim.c) redirecting to a backing file.
 
@@ -24,6 +27,7 @@ measured at drain time. That is reliable for the 100 ms pulses asserted
 here, but a future ~10 ms pulse can drain as one batch -- assert event
 counts and final state for those, not width.
 """
+import fcntl
 import json
 import os
 import re
@@ -32,6 +36,7 @@ import socket
 import struct
 import subprocess
 import sys
+import termios
 import threading
 import time
 
@@ -39,6 +44,11 @@ RUN_DIR = "/var/run/rss"
 GPIO_ROOT = "/sys/class/gpio"
 IRCUT1, IRCUT2, IRLED, IRLED2 = 52, 53, 49, 50
 PINS = (IRCUT1, IRCUT2, IRLED, IRLED2)
+PWM_ROOT = "/sys/class/pwm"
+PWM_CHIP = PWM_ROOT + "/pwmchip0"
+PWM_IRLED, PWM_IRLED2, PWM_ALT = 2, 3, 5
+PWM_CHANNELS = (PWM_IRLED, PWM_IRLED2, PWM_ALT)
+PWM_ABSENT = 7  # never created: the channel ric has to export itself
 WORK = os.environ.get("RIC_TEST_WORK", "/tmp/ric-test")
 RIC_BIN = os.environ.get("RIC_BIN", "asan-out/ric")
 ADC_PRELOAD = os.environ.get("RIC_ADC_PRELOAD", "")
@@ -68,6 +78,20 @@ def mount_tmpfs(target):
     subprocess.run(["mount", "-t", "tmpfs", "none", target], check=True)
 
 
+def pwm_reset(ch, period=0, duty=0, enable=0):
+    """Put a fake PWM channel into a known state; the default is what the
+    kernel hands out on a fresh export (no period, no duty, disabled).
+    Each file is staged outside the channel directory and renamed in, so
+    the reset itself never shows up as a write in the PwmWatch stream."""
+    d = "%s/pwm%d" % (PWM_CHIP, ch)
+    os.makedirs(d, exist_ok=True)
+    for name, val in (("period", period), ("duty_cycle", duty), ("enable", enable)):
+        tmp = "%s/stage/%s" % (PWM_ROOT, name)
+        with open(tmp, "w") as f:
+            f.write("%d\n" % val)
+        os.replace(tmp, "%s/%s" % (d, name))
+
+
 def setup_sandbox():
     mount_tmpfs("/sys")
     os.makedirs(GPIO_ROOT)
@@ -80,6 +104,14 @@ def setup_sandbox():
         with open(d + "/value", "w") as f:
             f.write("0")
     open(GPIO_ROOT + "/export", "w").close()
+    # pwm_park() checks access(pwmN/period) the same way. PWM_ABSENT gets
+    # no directory: that channel takes the export path, and since a plain
+    # file exports nothing, the failure path after it.
+    os.makedirs(PWM_CHIP)
+    os.makedirs(PWM_ROOT + "/stage")
+    for ch in PWM_CHANNELS:
+        pwm_reset(ch)
+    open(PWM_CHIP + "/export", "w").close()
     mount_tmpfs("/run")
     os.makedirs(RUN_DIR, exist_ok=True)
     os.makedirs(WORK, exist_ok=True)
@@ -147,6 +179,10 @@ class StubRvd:
         self.modes = []  # (monotonic, "day"|"night")
         self.fps_calls = []  # (monotonic, int value) from set-sensor-fps
         self.fps_error = False  # answer set-sensor-fps with an error
+        self.mode_error = False  # answer set-running-mode with an error
+        # hold the next set-running-mode this long before answering, the
+        # whole stub with it (a T23 dual-camera rvd's night switch)
+        self.mode_delay_once = 0.0
         self.lock = threading.Lock()
         self.path = RUN_DIR + "/rvd.sock"
         self._bind()
@@ -230,7 +266,15 @@ class StubRvd:
                     val = json.loads(req).get("value", "?")
                     with self.lock:
                         self.modes.append((time.monotonic(), val))
-                    resp = {"status": "ok", "mode": val}
+                        err = self.mode_error
+                        delay, self.mode_delay_once = self.mode_delay_once, 0.0
+                    if delay:
+                        time.sleep(delay)
+                    if err:
+                        resp = {"status": "error",
+                                "reason": "running mode did not change"}
+                    else:
+                        resp = {"status": "ok", "mode": val}
                 elif cmd == "set-sensor-fps":
                     val = json.loads(req).get("value", -1)
                     with self.lock:
@@ -260,6 +304,28 @@ class StubRvd:
 IN_CLOSE_WRITE = 0x00000008
 
 
+def inotify_pending(fd):
+    """Bytes of inotify events queued on fd and not read yet."""
+    buf = bytearray(4)
+    fcntl.ioctl(fd, termios.FIONREAD, buf)
+    return struct.unpack("i", buf)[0]
+
+
+def drained_mark(fd, lock, events, timeout=1.0):
+    """len(events) once the reader thread has taken every event queued
+    on fd. A write closed before the call has queued its IN_CLOSE_WRITE
+    already (ric writes before it answers a command), so it must count
+    before the mark, not after it. The reader holds lock from its read
+    to its last append, so an empty queue under lock means none is in
+    flight."""
+    deadline = time.monotonic() + timeout
+    while True:
+        with lock:
+            if inotify_pending(fd) == 0 or time.monotonic() > deadline:
+                return len(events)
+        time.sleep(0.002)
+
+
 class GpioWatch:
     def __init__(self):
         import ctypes
@@ -282,32 +348,86 @@ class GpioWatch:
             r, _, _ = select.select([self.fd], [], [], 0.2)
             if not r:
                 continue
-            data = os.read(self.fd, 4096)
-            t = time.monotonic()
-            off = 0
-            while off < len(data):
-                wd, mask, cookie, nlen = struct.unpack_from("iIII", data, off)
-                name = data[off + 16 : off + 16 + nlen].split(b"\0")[0].decode()
-                off += 16 + nlen
-                pin = self.wd_pin.get(wd)
-                if pin is None or not name:
-                    continue
-                try:
-                    content = open(
-                        "%s/gpio%d/%s" % (GPIO_ROOT, pin, name)
-                    ).read().strip()
-                except OSError:
-                    content = "?"
-                with self.lock:
+            with self.lock:
+                data = os.read(self.fd, 4096)
+                t = time.monotonic()
+                off = 0
+                while off < len(data):
+                    wd, mask, cookie, nlen = struct.unpack_from("iIII", data, off)
+                    name = data[off + 16 : off + 16 + nlen].split(b"\0")[0].decode()
+                    off += 16 + nlen
+                    pin = self.wd_pin.get(wd)
+                    if pin is None or not name:
+                        continue
+                    try:
+                        content = open(
+                            "%s/gpio%d/%s" % (GPIO_ROOT, pin, name)
+                        ).read().strip()
+                    except OSError:
+                        content = "?"
                     self.events.append((t, pin, name, content))
 
     def mark(self):
-        with self.lock:
-            return len(self.events)
+        return drained_mark(self.fd, self.lock, self.events)
 
     def since(self, mark, fname="value"):
         with self.lock:
             return [e for e in self.events[mark:] if e[2] == fname]
+
+
+class PwmWatch:
+    """GpioWatch for the fake pwmchip0: every attribute write on a
+    channel, plus writes to the chip's export file (channel None).
+    Content is the first line: ric newline-terminates what it writes,
+    and a plain file keeps the tail of a longer number it held before."""
+
+    def __init__(self):
+        import ctypes
+
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.fd = self.libc.inotify_init1(0)
+        if self.fd < 0:
+            raise OSError("inotify_init1 failed")
+        self.wd_dir = {}  # wd -> (directory, channel)
+        dirs = [(PWM_CHIP, None)]
+        dirs += [("%s/pwm%d" % (PWM_CHIP, ch), ch) for ch in PWM_CHANNELS]
+        for d, ch in dirs:
+            wd = self.libc.inotify_add_watch(self.fd, d.encode(), IN_CLOSE_WRITE)
+            self.wd_dir[wd] = (d, ch)
+        self.events = []  # (monotonic, channel, fname, content)
+        self.lock = threading.Lock()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while True:
+            r, _, _ = select.select([self.fd], [], [], 0.2)
+            if not r:
+                continue
+            with self.lock:
+                data = os.read(self.fd, 4096)
+                t = time.monotonic()
+                off = 0
+                while off < len(data):
+                    wd, mask, cookie, nlen = struct.unpack_from("iIII", data, off)
+                    name = data[off + 16 : off + 16 + nlen].split(b"\0")[0].decode()
+                    off += 16 + nlen
+                    if wd not in self.wd_dir or not name:
+                        continue
+                    d, ch = self.wd_dir[wd]
+                    try:
+                        content = (
+                            open("%s/%s" % (d, name)).read().split("\n")[0].strip()
+                        )
+                    except OSError:
+                        content = "?"
+                    self.events.append((t, ch, name, content))
+
+    def mark(self):
+        return drained_mark(self.fd, self.lock, self.events)
+
+    def since(self, mark):
+        with self.lock:
+            return list(self.events[mark:])
 
 
 # ── ric lifecycle ────────────────────────────────────────────────────
@@ -427,6 +547,56 @@ LUMA_CONF = (
 )
 
 
+def pwm_attr(events, ch, attr):
+    """Every value written to one attribute of one channel, in order."""
+    return [c for _, p, n, c in events if p == ch and n == attr]
+
+
+def pwm_last(events, ch, attr="duty_cycle"):
+    vals = pwm_attr(events, ch, attr)
+    return vals[-1] if vals else None
+
+
+def wait_duty(pw, pm, ch, val, timeout=3.0):
+    """Poll until ch's most recent duty_cycle write since pm equals val."""
+    return wait_for(lambda: pwm_last(pw.since(pm), ch) == val, timeout)
+
+
+def pwm_illegal_write(events, ch, period, duty):
+    """Replay ch's writes against the kernel's rule, from the state the
+    channel started in: a duty may never sit above the period in force,
+    and nothing but a period is accepted while there is no period at all
+    (kernels before the invalid-state relaxation answer EINVAL even for
+    duty 0). Returns the first write a real pwmchip would have refused,
+    or None."""
+    for e in events:
+        _, p, name, content = e
+        if p != ch or name not in ("period", "duty_cycle"):
+            continue
+        val = int(content)
+        new_period = val if name == "period" else period
+        new_duty = val if name == "duty_cycle" else duty
+        if new_period == 0 or new_duty > new_period:
+            return e
+        period, duty = new_period, new_duty
+    return None
+
+
+def gpio_touched(watch, gm, pin):
+    """Any value or direction write on pin since gm."""
+    return [e for e in watch.since(gm) + watch.since(gm, "direction") if e[1] == pin]
+
+
+# The LUMA_CONF board with its 850nm bank on a PWM channel instead of a pin.
+PWM_CONF = (
+    "gpio_ircut = %d\ngpio_ircut2 = %d\npwm_irled = %d\n" % (IRCUT1, IRCUT2, PWM_IRLED)
+    + "trigger = luma\nnight_luma = 20\nnight_gain = 80000\n"
+    + "day_gain_pct = 25\nhysteresis_sec = 2\npulse_ms = 100\n"
+)
+# No pins and no channels: everything comes from /etc/thingino.json.
+DISCOVER_CONF = "trigger = luma\nnight_luma = 20\nnight_gain = 80000\nhysteresis_sec = 2\n"
+
+
 # ── scenarios ────────────────────────────────────────────────────────
 
 
@@ -495,6 +665,50 @@ def scenario_dusk_dawn(stub, watch):
     result(wait_last(watch, gm, IRLED, "0"), "dawn: IR LED off", str(watch.since(gm)))
     ok = wait_last(watch, gm, IRCUT1, "0") and wait_last(watch, gm, IRCUT2, "0")
     result(ok, "dawn: coil de-energized after pulse", str(watch.since(gm)))
+    ric.stop()
+
+
+def scenario_ircut_dev(stub, watch):
+    """An IR-cut behind a motor driver's node (tmi8152, gc6153): ric writes
+    "0" (filter out) at dusk and "1" (filter in) at dawn, and drives no
+    ircut pin."""
+    node = WORK + "/ircut_node"
+    with open(node, "w") as f:
+        f.write("x")
+
+    def node_is(v):
+        with open(node) as f:
+            return f.read() == v
+
+    conf = (
+        "ircut_dev = %s\ngpio_irled = %d\n" % (node, IRLED)
+        + "trigger = luma\nnight_luma = 20\nnight_gain = 80000\n"
+        + "day_gain_pct = 25\nhysteresis_sec = 2\n"
+    )
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    start = watch.mark()
+    ric = Ric("ircutdev", conf)
+    if not ric.wait_running():
+        result(False, "ircut dev: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+
+    gm, mm = watch.mark(), stub.mark()
+    stub.set_scene(luma=5, gain=20000, ev=100000)
+    ok = wait_for(lambda: "night" in stub.modes_since(mm), 4)
+    result(ok and wait_for(lambda: node_is("0"), 2), "ircut dev: dusk writes 0 (filter out)",
+           ric.read_log()[-300:])
+    result(wait_last(watch, gm, IRLED, "1"), "ircut dev: IR LED on at dusk", str(watch.since(gm)))
+
+    time.sleep((3 + 1) * POLL_MS / 1000.0)
+    gm, mm = watch.mark(), stub.mark()
+    stub.set_scene(luma=5, gain=4000, ev=100000)
+    ok = wait_for(lambda: "day" in stub.modes_since(mm), 4)
+    result(ok and wait_for(lambda: node_is("1"), 2), "ircut dev: dawn writes 1 (filter in)",
+           ric.read_log()[-300:])
+    pins = [p for _, p, _, _ in watch.since(start) if p in (IRCUT1, IRCUT2)]
+    result(not pins, "ircut dev: no ircut pin driven", str(pins))
     ric.stop()
 
 
@@ -651,6 +865,123 @@ def scenario_baseline_refresh(stub, watch):
     ok = wait_for(lambda: "day" in stub.modes_since(mm2), 6)
     result(ok, "baseline-refresh: running max restores an honest day trigger",
            str(stub.modes_since(mm2)) + " " + ric.read_log()[-200:])
+    ric.stop()
+
+
+def night_baselines(log):
+    """Every value the night baseline took, in order, whatever the
+    wording of the line that set it."""
+    return [int(v) for v in re.findall(
+        r"night baseline(?:: gain=| raised \d+ -> | re-anchored at )(\d+)", log)]
+
+
+def scenario_baseline_zero_repair(stub, watch):
+    """A night baseline sampled while the vendor gain readback was dead
+    (valid field, value 0 -- T41 gc4023) leaves the ratio threshold at 0
+    and the lit-IR guard blocks the luma day test, so night never ends.
+    The first real night reading must raise it like any low baseline."""
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("zerobase", LUMA_CONF)
+    if not ric.wait_running():
+        result(False, "baseline-zero-repair: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+
+    mm = stub.mark()
+    stub.set_scene(luma=17, gain=20000, ev=60000)
+    if not wait_for(lambda: "night" in stub.modes_since(mm), 5):
+        result(False, "baseline-zero-repair: night entry", str(stub.modes_since(mm)))
+        ric.stop()
+        return
+    stub.set_scene(luma=17, gain=0, ev=60000,
+                   valid_mask=(1 << 0) | (1 << 1) | (1 << 2) | (1 << 3))
+    ok = wait_for(lambda: "night baseline: gain=0" in ric.read_log(), 8)
+    result(ok, "baseline-zero-repair: the dead readback lands a zero baseline",
+           ric.read_log()[-300:])
+
+    stub.set_scene(luma=8, gain=20000, ev=80000)
+    ok = wait_for(lambda: night_baselines(ric.read_log())[-1:] == [20000], 4)
+    result(ok, "baseline-zero-repair: the first real reading raises it",
+           str(night_baselines(ric.read_log())))
+
+    mm2 = stub.mark()
+    stub.set_scene(luma=45, gain=3000, ev=3000)
+    ok = wait_for(lambda: "day" in stub.modes_since(mm2), 8)
+    result(ok, "baseline-zero-repair: the ratio exits to day at dawn",
+           str(stub.modes_since(mm2)) + " " + ric.read_log()[-300:])
+    ric.stop()
+
+
+def scenario_baseline_zero_day(stub, watch):
+    """A day switch zeroes the night baseline; a day reading must not
+    refill it."""
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("zerobaseday", LUMA_CONF)
+    if not ric.wait_running():
+        result(False, "baseline-zero-day: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    mm = stub.mark()
+    stub.set_scene(luma=5, gain=20000, ev=100000)
+    wait_for(lambda: "night" in stub.modes_since(mm), 5)
+    wait_for(lambda: "night baseline: gain=20000" in ric.read_log(), 5)
+    mm = stub.mark()
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ok = wait_for(lambda: "day" in stub.modes_since(mm), 8)
+    result(ok, "baseline-zero-day: dawn switches to day", str(stub.modes_since(mm)))
+    n = len(ric.read_log())
+    time.sleep(10 * POLL_MS / 1000.0)
+    result(night_baselines(ric.read_log()[n:]) == [],
+           "baseline-zero-day: day readings leave the night baseline alone",
+           str(night_baselines(ric.read_log()[n:])))
+    ric.stop()
+
+
+def scenario_baseline_zero_probe(stub, watch):
+    """With the baseline at 0, a recheck probe lifts the IR and the dark
+    room reads near-ceiling gain. Adopting that would put the IR-lit gain
+    under the ratio and fake a day; the baseline must come from the
+    IR-lit reading after the probe."""
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("zerobaseprobe", LUMA_CONF + "probe_recheck_sec = 2\n")
+    if not ric.wait_running():
+        result(False, "baseline-zero-probe: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    mm = stub.mark()
+    stub.set_scene(luma=17, gain=20000, ev=60000)
+    if not wait_for(lambda: "night" in stub.modes_since(mm), 5):
+        result(False, "baseline-zero-probe: night entry", str(stub.modes_since(mm)))
+        ric.stop()
+        return
+    stub.set_scene(luma=17, gain=0, ev=60000,
+                   valid_mask=(1 << 0) | (1 << 1) | (1 << 2) | (1 << 3))
+    if not wait_for(lambda: "night baseline: gain=0" in ric.read_log(), 8):
+        result(False, "baseline-zero-probe: zero baseline", ric.read_log()[-300:])
+        ric.stop()
+        return
+
+    gm = watch.mark()
+    if not wait_for(lambda: last_value(watch.since(gm), IRLED) == "0", 6):
+        result(False, "baseline-zero-probe: recheck probe lifts IR", str(watch.since(gm)))
+        ric.stop()
+        return
+    stub.set_scene(luma=8, gain=100000, ev=900000)  # dark room, IR off
+    # gm predates the lift, so a probe that ends fast is still seen
+    ok = wait_for(lambda: last_value(watch.since(gm), IRLED) == "1", 6)
+    result(ok, "baseline-zero-probe: darkness restores IR", str(watch.since(gm)))
+    mm = stub.mark()
+    stub.set_scene(luma=17, gain=20000, ev=60000)  # IR lit again
+    ok = wait_for(lambda: night_baselines(ric.read_log())[-1:] == [20000], 6)
+    result(ok, "baseline-zero-probe: the baseline comes from the IR-lit reading",
+           str(night_baselines(ric.read_log())))
+    result(100000 not in night_baselines(ric.read_log()),
+           "baseline-zero-probe: the probe reading is never adopted",
+           str(night_baselines(ric.read_log())))
+    time.sleep(6 * POLL_MS / 1000.0)
+    result("day" not in stub.modes_since(mm), "baseline-zero-probe: no false day",
+           str(stub.modes_since(mm)))
     ric.stop()
 
 
@@ -904,6 +1235,553 @@ def scenario_probe_recheck(stub, watch):
     ric.stop()
 
 
+def scenario_probe_blind(stub, watch):
+    """With the filter out, IR washes a lit scene down to the AE floor
+    (okcam QC5: gain 1x, ev 1, luma 72 at full room light): the night
+    baseline has nothing to dip under, and with probe_recheck_sec off
+    night never ended. A floor baseline earns an ambient probe every
+    probe_blind_sec; a baseline above the floor does not."""
+    conf = LUMA_CONF + "probe_blind_sec = 2\n"
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("problind", conf)
+    if not ric.wait_running():
+        result(False, "blind: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+
+    # a baseline above the floor: no blind probe
+    mm = stub.mark()
+    stub.set_scene(luma=6, gain=8192, ev=50000000)
+    if not wait_for(lambda: "night" in stub.modes_since(mm), 4):
+        result(False, "blind: first night entry", str(stub.modes_since(mm)))
+        ric.stop()
+        return
+    stub.set_scene(luma=72, gain=1300, ev=370000)
+    time.sleep((3 + 3) * POLL_MS / 1000.0)
+    gm = watch.mark()
+    time.sleep(3.0)
+    result(last_value(watch.since(gm), IRLED) is None and "AE floor" not in ric.read_log(),
+           "blind: a baseline above the floor is not probed", str(watch.since(gm)))
+    ric.stop()
+
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("problind2", conf)
+    if not ric.wait_running():
+        result(False, "blind: ric restart", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+    mm = stub.mark()
+    stub.set_scene(luma=6, gain=8192, ev=50000000)
+    if not wait_for(lambda: "night" in stub.modes_since(mm), 4):
+        result(False, "blind: night entry", str(stub.modes_since(mm)))
+        ric.stop()
+        return
+    # IR-washed floor: gain 1x, ev 1, steady
+    stub.set_scene(luma=72, gain=256, ev=1)
+    ok = wait_for(lambda: "night baseline at the AE floor" in ric.read_log(), 4)
+    result(ok, "blind: a floor baseline is logged", ric.read_log()[-300:])
+    gm = watch.mark()
+    ok = wait_for(lambda: last_value(watch.since(gm), IRLED) == "0", 5)
+    result(ok, "blind: the floor baseline is probed on probe_blind_sec",
+           str(watch.since(gm)))
+    stub.set_scene(luma=95, gain=256, ev=1)  # the room light is on
+    ok = wait_for(lambda: "day" in stub.modes_since(mm), 6)
+    result(ok, "blind: a lit probe completes into day", ric.read_log()[-300:])
+    ric.stop()
+
+
+def scenario_probe_raise_keeps_ev(stub, watch):
+    """okcam QC5, filter out: dark baseline gain 266 / ev 13; at lights-on
+    the gain jitters up at the AE floor (319) with the lit scene's ev 1.
+    The baseline raise used to copy that ev, leaving a dip threshold of 0
+    and night forever. It must keep the dark ev, so ev 1 dips and the
+    probe brings the day back."""
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("raiseev", LUMA_CONF)
+    if not ric.wait_running():
+        result(False, "raise-ev: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+    mm = stub.mark()
+    stub.set_scene(luma=3, gain=67584, ev=100000)
+    if not wait_for(lambda: "night" in stub.modes_since(mm), 4):
+        result(False, "raise-ev: night entry", str(stub.modes_since(mm)))
+        ric.stop()
+        return
+    stub.set_scene(luma=20, gain=266, ev=13)  # IR-lit, filter out
+    ok = wait_for(lambda: "night baseline: gain=266 ev=13" in ric.read_log(), 4)
+    result(ok, "raise-ev: dark baseline gain 266 ev 13", ric.read_log()[-300:])
+    gm = watch.mark()
+    stub.set_scene(luma=72, gain=319, ev=1)  # lights on: gain jitter, tiny ev
+    ok = wait_for(lambda: last_value(watch.since(gm), IRLED) == "0", 5)
+    result(ok, "raise-ev: the lit ev dips under the kept dark ev: probe",
+           ric.read_log()[-400:])
+    ok = wait_for(lambda: "day" in stub.modes_since(mm), 6)
+    result(ok, "raise-ev: the probe completes into day", ric.read_log()[-300:])
+    ric.stop()
+
+
+def _room_model(stub, watch, stop, scenes):
+    """Answer get-exposure from what the camera itself does: the day
+    table in day mode, the IR-lit night table with the LEDs on, and the
+    night table with the LEDs off (an ambient probe). `scenes` maps
+    "day", "ir" and "probe" to a scene and may be swapped while running."""
+    while not stop.is_set():
+        modes = stub.modes_since(0)
+        mode = modes[-1] if modes else "day"
+        led = last_value(watch.since(0), IRLED)
+        if mode == "day":
+            sc = scenes["day"]
+        else:
+            sc = scenes["ir"] if led == "1" else scenes["probe"]
+        if stub.scene != sc:
+            stub.set_scene(**sc)
+        time.sleep(0.02)
+
+
+# A dim room lit by a screen, as a T41 (Wyze Cam v4: T41NQ, OS04D10)
+# reads it: with the IR off on the night table the probe sees luma over
+# night_luma at a gain under night_gain, so it calls day; the day table
+# then reads the same room at a gain over night_gain, so day
+# verification sends it back. The IR-lit night table reads luma over
+# night_luma at a gain under half night_gain. Gains in total_gain's
+# [24.8] (256 = 1x): that firmware read them in log2 Q16, and its
+# profile's night_gain 350000 there is 10373 here.
+TWO_TABLES_CONF = (LUMA_CONF.replace("night_gain = 80000", "night_gain = 10373")
+                   + "probe_gain_pct = 95\nprobe_holdoff_sec = 1\nprobe_recheck_sec = 2\n")
+
+
+def two_tables_scenes():
+    return {
+        "day": dict(luma=52, gain=24176, ev=140000, valid_mask=63),
+        "ir": dict(luma=40, gain=860, ev=5915, valid_mask=63),
+        "probe": dict(luma=32, gain=1497, ev=10317, valid_mask=63),
+    }
+
+
+def scenario_probe_ends_with_day(stub, watch):
+    """A probe ends with the day it produces. Day verification runs in
+    the cooldown after the switch, so it can revert the day before any
+    later poll sees day mode; the probe was then still "active" in
+    night, and once the day lockout ended it read the IR-lit scene (luma
+    over night_luma with the LEDs on) as if the IR were off and called
+    day on the LEDs' light. Here the first probe's day fails, and from
+    then on the room reads dark with the IR off: no day may follow."""
+    scenes = two_tables_scenes()
+    stub.set_scene(**scenes["day"])
+    stop = threading.Event()
+    mm = stub.mark()
+    t = threading.Thread(target=_room_model, args=(stub, watch, stop, scenes), daemon=True)
+    t.start()
+    ric = Ric("probeendsday", TWO_TABLES_CONF)
+    try:
+        if not ric.wait_running():
+            result(False, "probe ends with day: ric start", "no 'ric running'")
+            return
+        if not wait_for(lambda: "night" in stub.modes_since(mm), 6):
+            result(False, "probe ends with day: night entry", str(stub.modes_since(mm)))
+            return
+        ok = wait_for(lambda: "day verification failed" in ric.read_log(), 20)
+        result(ok, "probe ends with day: the probe's day fails verification",
+               ric.read_log()[-400:])
+        if not ok:
+            return
+        # From here the room is dark with the IR off.
+        scenes["probe"] = dict(luma=5, gain=17608, ev=200000, valid_mask=63)
+        if not wait_for(lambda: stub.modes_since(mm)[-1:] == ["night"], 3):
+            result(False, "probe ends with day: back in night", str(stub.modes_since(mm)))
+            return
+        mn = stub.mark()
+        # the day lockout (30 polls) and a few probes past it
+        time.sleep((30 + 20) * POLL_MS / 1000.0)
+        result("day" not in stub.modes_since(mn),
+               "probe ends with day: no day on the IR-lit scene after the lockout",
+               "modes=%s log=%s" % (stub.modes_since(mn), ric.read_log()[-600:]))
+    finally:
+        stop.set()
+        ric.stop()
+
+
+def scenario_probe_two_tables(stub, watch):
+    """The TWO_TABLES room: the probe calls day, verification sends it
+    back, and nothing changes. After one failed day a probe may switch
+    again only when the room is clearly brighter than that probe saw.
+    Readings are a Wyze Cam v4's (T41NQ, OS04D10)."""
+    scenes = two_tables_scenes()
+    stub.set_scene(**scenes["day"])
+    stop = threading.Event()
+    mm = stub.mark()
+    t = threading.Thread(target=_room_model, args=(stub, watch, stop, scenes), daemon=True)
+    t.start()
+    ric = Ric("twotables", TWO_TABLES_CONF)
+    try:
+        if not ric.wait_running():
+            result(False, "two tables: ric start", "no 'ric running'")
+            return
+        if not wait_for(lambda: "night" in stub.modes_since(mm), 6):
+            result(False, "two tables: night entry", str(stub.modes_since(mm)))
+            return
+        mn = stub.mark()
+        time.sleep(40)
+        days = stub.modes_since(mn).count("day")
+        result(days <= 1,
+               "two tables: one failed day, then no more day switches in 40 s",
+               "day switches=%d log=%s" % (days, ric.read_log()[-600:]))
+        result("is no brighter than the failed day's" in ric.read_log(),
+               "two tables: later probes are held to the failed day's reading",
+               ric.read_log()[-600:])
+        waits = [int(w) for w in re.findall(r"next recheck in (\d+)s", ric.read_log())]
+        result(waits and max(waits) == 8,
+               "two tables: the rechecks back off to 4x probe_recheck_sec and no further",
+               "waits=%s" % waits)
+        st = ric_status()
+        result(st is not None and st.get("state") == "night",
+               "two tables: the room holds night", str(st))
+        # Dawn: the probe now reads clearly brighter than the rejected
+        # one, and the day table clears night_gain: a day that sticks.
+        md = stub.mark()
+        scenes["probe"] = dict(luma=70, gain=911, ev=4000, valid_mask=63)
+        scenes["day"] = dict(luma=80, gain=2123, ev=30000, valid_mask=63)
+        scenes["ir"] = dict(luma=75, gain=737, ev=3500, valid_mask=63)
+        ok = wait_for(lambda: "day" in stub.modes_since(md), 90)
+        result(ok, "two tables: a clearly brighter room still reaches day",
+               ric.read_log()[-400:])
+        if ok:
+            time.sleep(3)
+            result(stub.modes_since(md)[-1] == "day",
+                   "two tables: that day sticks", str(stub.modes_since(md)))
+    finally:
+        stop.set()
+        ric.stop()
+
+
+def scenario_probe_no_ev_dawn(stub, watch):
+    """The same guard where the HAL reports no EV (SigmaStar: valid_mask
+    without the EV bit). At first light a probe calls day, and the day
+    table, with the filter back in, reads a gain over night_gain, so the
+    day fails. Later the sun is up: AE has cut gain and exposure by two
+    orders of magnitude but holds luma near its target, so luma is not
+    "clearly brighter" than the failed probe's. Gain x exposure is, and
+    the camera must reach a day that sticks. Readings are an SSC377D
+    bullet camera's (GC4653), from a morning when a luma-only test kept
+    five units in night until a forced day, with its gains brought to
+    total_gain's [24.8] (256 = 1x; that HAL reported 1024 = 1x)."""
+    conf = (LUMA_CONF.replace("night_gain = 80000", "night_gain = 10000")
+            + "probe_gain_pct = 95\nprobe_holdoff_sec = 1\nprobe_recheck_sec = 2\n")
+    no_ev = 55  # gain, time, luma, wb: no EV
+    scenes = {
+        "day": dict(luma=80, gain=11250, exposure_us=33000, valid_mask=no_ev),
+        "ir": dict(luma=85, gain=5000, exposure_us=33000, valid_mask=no_ev),
+        "probe": dict(luma=82, gain=4600, exposure_us=33000, valid_mask=no_ev),
+    }
+    stub.set_scene(**scenes["day"])
+    stop = threading.Event()
+    mm = stub.mark()
+    t = threading.Thread(target=_room_model, args=(stub, watch, stop, scenes), daemon=True)
+    t.start()
+    ric = Ric("noevdawn", conf)
+    try:
+        if not ric.wait_running():
+            result(False, "no-EV dawn: ric start", "no 'ric running'")
+            return
+        if not wait_for(lambda: "night" in stub.modes_since(mm), 6):
+            result(False, "no-EV dawn: night entry", str(stub.modes_since(mm)))
+            return
+        mf = stub.mark()
+        ok = wait_for(lambda: "probe's day failed" in ric.read_log(), 40)
+        result(ok, "no-EV dawn: the first-light day fails", ric.read_log()[-400:])
+        if not ok:
+            return
+        time.sleep(3)
+        result(stub.modes_since(mf)[-1:] == ["night"],
+               "no-EV dawn: back in night after the failed day", str(stub.modes_since(mf)))
+        # Morning comes in steps of half the gain. Each step dips the
+        # IR-lit gain under probe_gain_pct of the baseline, so a probe
+        # runs, and the baseline is resampled after it, as on the
+        # cameras: the day ratio (25 % of the baseline) never fires. AE
+        # holds luma at its target the whole way, so only gain x
+        # exposure shows the room getting brighter.
+        steps = [
+            (2500, 2300, 7500, 33000),
+            (1250, 1150, 3750, 33000),
+            (625, 575, 1875, 33000),
+            (312, 287, 750, 8000),
+            (260, 265, 257, 1100),
+        ]
+        md = stub.mark()
+        for ir_g, probe_g, day_g, exp in steps:
+            scenes["ir"] = dict(luma=87, gain=ir_g, exposure_us=exp, valid_mask=no_ev)
+            scenes["probe"] = dict(luma=84, gain=probe_g, exposure_us=exp, valid_mask=no_ev)
+            scenes["day"] = dict(luma=88, gain=day_g, exposure_us=exp, valid_mask=no_ev)
+            if wait_for(lambda: "day" in stub.modes_since(md), 15):
+                break
+        ok = wait_for(lambda: "day" in stub.modes_since(md), 30)
+        result(ok, "no-EV dawn: daylight reaches day on gain x exposure",
+               ric.read_log()[-600:])
+        if ok:
+            time.sleep(5)
+            result(stub.modes_since(md)[-1] == "day",
+                   "no-EV dawn: that day sticks", str(stub.modes_since(md)))
+    finally:
+        stop.set()
+        ric.stop()
+
+
+# IR washes the room to the AE floor with the filter out (gain 1x, ev 1),
+# so no dip can show daylight and only the blind probe ends the night:
+# the case where a reading that can never be beaten would hold night all
+# day. The day table reads the room dark until daylight comes.
+BLIND_CONF = LUMA_CONF + "probe_blind_sec = 2\nprobe_holdoff_sec = 1\n"
+DARK = dict(luma=6, gain=8192, ev=50000000)
+
+
+def _transient_then_daylight(stub, watch, name, conf, transient, daylight, ir=None,
+                             dark_probes=0):
+    """Night on an IR-washed floor baseline; a probe sees `transient`
+    (headlights) and calls a day that fails, since the day table reads
+    the room dark; then daylight comes, with the IR off reading
+    `daylight` on both tables. `dark_probes` probes find the room dark
+    before the transient. Returns (ric, stop, the mode mark at the
+    failure, scenes) for the caller to judge, or None after reporting a
+    setup failure."""
+    scenes = {"day": dict(luma=120, gain=500, ev=4000),
+              "ir": ir or dict(luma=72, gain=256, ev=1),
+              "probe": dict(DARK)}
+    stub.set_scene(**scenes["day"])
+    stop = threading.Event()
+    t = threading.Thread(target=_room_model, args=(stub, watch, stop, scenes), daemon=True)
+    t.start()
+    ric = Ric(name, conf)
+    if not ric.wait_running():
+        result(False, "%s: ric start" % name, "no 'ric running'")
+        stop.set()
+        ric.stop()
+        return None
+    time.sleep(0.5)
+    mm = stub.mark()
+    scenes["day"] = dict(DARK)
+    if not wait_for(lambda: "night" in stub.modes_since(mm), 4):
+        result(False, "%s: night entry" % name, str(stub.modes_since(mm)))
+        stop.set()
+        ric.stop()
+        return None
+    if not wait_for(lambda: "AE floor" in ric.read_log(), 4):
+        result(False, "%s: a floor baseline" % name, ric.read_log()[-300:])
+        stop.set()
+        ric.stop()
+        return None
+    if not wait_for(lambda: ric.read_log().count("probe found darkness") >= dark_probes,
+                    4 + 4 * dark_probes):
+        result(False, "%s: dark probes before the transient" % name, ric.read_log()[-300:])
+        stop.set()
+        ric.stop()
+        return None
+    scenes["probe"] = dict(transient)
+    ok = wait_for(lambda: "day verification failed" in ric.read_log(), 10)
+    result(ok, "%s: the transient's day fails" % name, ric.read_log()[-400:])
+    if not ok:
+        stop.set()
+        ric.stop()
+        return None
+    mf = stub.mark()
+    scenes["probe"] = dict(daylight)
+    scenes["day"] = dict(daylight)
+    return ric, stop, mf, scenes
+
+
+def scenario_probe_floor_transient(stub, watch):
+    """Headlights reach a probe: the room reads at the AE floor (gain 1x,
+    ev 1, luma high), the probe calls day, and the day table, the lights
+    gone, sends it back. Kept as the reading to beat, that floor could
+    never be beaten, and a camera whose only way back is the probe would
+    hold night through the day. A failed day at the floor keeps nothing:
+    the daylight that follows reaches day. Once with EV, once where only
+    gain and exposure are reported (gain 1x). And with no EV, a transient
+    just over the floor (gain 300 at 100 us) is kept, while the daylight
+    after it reads gain 1x at a longer exposure: no less gain x exposure
+    and no more luma, but AE at its floor is as bright as AE can tell,
+    so it is brighter than any kept reading: day, not the expiry."""
+    legs = [
+        ("floor-ev", dict(luma=200, gain=256, ev=1), dict(luma=120, gain=256, ev=1)),
+        ("floor-gain",
+         dict(luma=200, gain=256, exposure_us=100, valid_mask=55),
+         dict(luma=120, gain=256, exposure_us=150, valid_mask=55)),
+        ("floor-daylight",
+         dict(luma=200, gain=300, exposure_us=100, valid_mask=55),
+         dict(luma=120, gain=256, exposure_us=150, valid_mask=55)),
+    ]
+    for name, transient, daylight in legs:
+        ir = None if name == "floor-ev" else dict(luma=72, gain=256, exposure_us=20000,
+                                                  valid_mask=55)
+        r = _transient_then_daylight(stub, watch, name, BLIND_CONF, transient, daylight, ir)
+        if r is None:
+            continue
+        ric, stop, mf, _ = r
+        try:
+            if name == "floor-daylight":
+                result("a probe needs a room brighter than ev 0 gx 30000" in ric.read_log(),
+                       "%s: a failed day just over the floor is kept" % name,
+                       ric.read_log()[-400:])
+            else:
+                result("at the AE floor" in ric.read_log()
+                       and "a probe needs" not in ric.read_log(),
+                       "%s: a failed day at the AE floor keeps no reading" % name,
+                       ric.read_log()[-400:])
+            # the day lockout (30 polls), then a blind probe (2 s)
+            ok = wait_for(lambda: "day" in stub.modes_since(mf), 15)
+            result(ok, "%s: daylight after the transient reaches day" % name,
+                   ric.read_log()[-500:])
+            if ok:
+                time.sleep(3)
+                result(stub.modes_since(mf)[-1] == "day",
+                       "%s: that day sticks" % name, str(stub.modes_since(mf)))
+        finally:
+            stop.set()
+            ric.stop()
+
+
+def scenario_probe_reject_expires(stub, watch):
+    """A transient near the floor (gain just over 1x, ev 2) is kept as
+    the reading to beat, and the daylight after it reads no brighter:
+    the reading binds for probe_reject_sec and no longer, so the day
+    comes once it expires."""
+    conf = BLIND_CONF + "probe_reject_sec = 20\n"
+    r = _transient_then_daylight(stub, watch, "rejectexpiry", conf,
+                                 dict(luma=200, gain=300, ev=2),
+                                 dict(luma=120, gain=300, ev=2))
+    if r is None:
+        return
+    ric, stop, mf, _ = r
+    try:
+        result("for 20s a probe needs a room brighter than ev 2" in ric.read_log(),
+               "reject expiry: the failed day's reading is kept",
+               ric.read_log()[-400:])
+        ok = wait_for(lambda: "expired after 20s" in ric.read_log(), 24)
+        result(ok, "reject expiry: the reading expires after probe_reject_sec",
+               ric.read_log()[-500:])
+        if not ok:
+            return
+        log = ric.read_log()
+        before = log[:log.index("expired after 20s")]
+        held = before[before.index("day verification failed"):]
+        result("is no brighter than the failed day's" in held,
+               "reject expiry: until then the daylight probes are held to it",
+               held[-600:])
+        days_before = stub.modes_since(mf).count("day")
+        result(days_before == 0, "reject expiry: no day before the expiry",
+               str(stub.modes_since(mf)))
+        ok = wait_for(lambda: "day" in stub.modes_since(mf), 8)
+        result(ok, "reject expiry: daylight reaches day once it expires",
+               ric.read_log()[-500:])
+        if ok:
+            time.sleep(3)
+            result(stub.modes_since(mf)[-1] == "day",
+                   "reject expiry: that day sticks", str(stub.modes_since(mf)))
+    finally:
+        stop.set()
+        ric.stop()
+
+
+def scenario_probe_reject_live(stub, watch):
+    """probe_blind_sec and probe_reject_sec are live thresholds:
+    get-thresholds lists them, set-threshold range-checks them, and
+    probe_reject_sec 0 drops a kept reading on the next poll instead of
+    leaving the daylight to wait out the old expiry."""
+    conf = BLIND_CONF + "probe_reject_sec = 600\n"
+    r = _transient_then_daylight(stub, watch, "rejectlive", conf,
+                                 dict(luma=200, gain=300, ev=2),
+                                 dict(luma=120, gain=300, ev=2))
+    if r is None:
+        return
+    ric, stop, mf, _ = r
+    sock = RUN_DIR + "/ric.sock"
+    try:
+        result("for 600s a probe needs a room brighter than ev 2" in ric.read_log(),
+               "reject live: the failed day's reading is kept", ric.read_log()[-400:])
+        t = ctrl_cmd(sock, {"cmd": "get-thresholds"}) or {}
+        result(t.get("probe_reject_sec") == 600 and "probe_blind_sec" in t,
+               "reject live: get-thresholds lists probe_reject_sec and probe_blind_sec",
+               str(t))
+        for key in ("probe_reject_sec", "probe_blind_sec"):
+            r = ctrl_cmd(sock, {"cmd": "set-threshold", "key": key, "value": 86401})
+            result(r is not None and r.get("status") == "error",
+                   "reject live: %s out of range is refused" % key, str(r))
+        r = ctrl_cmd(sock, {"cmd": "set-threshold", "key": "probe_blind_sec", "value": 3})
+        t = ctrl_cmd(sock, {"cmd": "get-thresholds"}) or {}
+        result(r is not None and r.get("status") == "ok" and t.get("probe_blind_sec") == 3,
+               "reject live: probe_blind_sec is set live", "%s %s" % (r, t))
+        days = stub.modes_since(mf).count("day")
+        result(days == 0, "reject live: no day while the reading binds",
+               str(stub.modes_since(mf)))
+        r = ctrl_cmd(sock, {"cmd": "set-threshold", "key": "probe_reject_sec", "value": 0})
+        result(r is not None and r.get("status") == "ok",
+               "reject live: probe_reject_sec 0 accepted", str(r))
+        ok = wait_for(lambda: "expired after 0s" in ric.read_log(), 4)
+        result(ok, "reject live: 0 drops the kept reading on the next poll",
+               ric.read_log()[-500:])
+        ok = wait_for(lambda: "day" in stub.modes_since(mf), 12)
+        result(ok, "reject live: daylight then reaches day without the 600 s wait",
+               ric.read_log()[-500:])
+    finally:
+        stop.set()
+        ric.stop()
+
+
+def scenario_probe_dawn_latency(stub, watch):
+    """How long a dawn waits after one failed day, at worst. While no
+    day has failed, a dark recheck keeps its interval. After one, the
+    interval recheck doubles its wait each time the room reads no
+    brighter, up to 4x: daylight that comes just after a dark recheck
+    waits 4 x probe_blind_sec for the next one (with the default 300 s,
+    20 minutes), plus the probe itself. Here probe_blind_sec is 2 s."""
+    r = _transient_then_daylight(stub, watch, "dawnlatency", BLIND_CONF,
+                                 dict(luma=60, gain=2000, ev=500), dict(DARK),
+                                 dark_probes=2)
+    if r is None:
+        return
+    ric, stop, mf, scenes = r
+    try:
+        log = ric.read_log()
+        early = log[:log.index("day verification failed")]
+        waits = [int(w) for w in re.findall(r"next recheck in (\d+)s", early)]
+        result(waits and set(waits) == {2},
+               "dawn latency: before a failed day, dark rechecks keep their interval",
+               "waits=%s" % waits)
+        ok = wait_for(lambda: len(re.findall(r"next recheck in 8s", ric.read_log())) >= 2, 40)
+        waits = [int(w) for w in re.findall(r"next recheck in (\d+)s", ric.read_log())]
+        result(ok and max(waits) == 8,
+               "dawn latency: after it, the rechecks back off to 4x and no further",
+               "waits=%s" % waits)
+        if not ok:
+            return
+        # Daylight right after a dark recheck: the worst case.
+        n = len(re.findall(r"probe found darkness", ric.read_log()))
+        if not wait_for(lambda: len(re.findall(r"probe found darkness", ric.read_log())) > n, 12):
+            result(False, "dawn latency: a dark recheck to start from", ric.read_log()[-400:])
+            return
+        md = stub.mark()
+        t0 = time.monotonic()
+        daylight = dict(luma=120, gain=300, ev=2)
+        scenes["probe"] = daylight
+        scenes["day"] = daylight
+        ok = wait_for(lambda: "day" in stub.modes_since(md), 20)
+        dt = time.monotonic() - t0
+        # 4 x 2 s from the baseline after the dark recheck (the restored
+        # IR's cooldown and settling, about 6 polls), then the probe:
+        # settle, hysteresis and the switch (8 polls)
+        bound = 8 + (6 + 8) * POLL_MS / 1000.0 + 3.5
+        result(ok and dt <= bound,
+               "dawn latency: daylight after a dark recheck reaches day within "
+               "4x probe_blind_sec and the probe (%.1f s, bound %.1f s)" % (dt, bound),
+               ric.read_log()[-500:])
+    finally:
+        stop.set()
+        ric.stop()
+
+
 def scenario_recheck_rearm(stub, watch):
     """Shortening probe_recheck_sec at runtime must re-arm the running
     countdown: the bench sets a short interval mid-night to bound its
@@ -1046,7 +1924,9 @@ def scenario_zero_exposure(stub, watch):
         ric.stop()
         return
     mm = stub.mark()
-    time.sleep(2.5)
+    # ric warns after ten empty polls (2 s here), then never again
+    wait_for(lambda: "no valid gain, luma or ev" in ric.read_log(), 5)
+    time.sleep(1.0)
     modes = stub.modes_since(mm)
     result(
         "night" not in modes,
@@ -1061,6 +1941,46 @@ def scenario_zero_exposure(stub, watch):
     ok = r is not None and r.get("state") == "night"
     ev_ok = wait_for(lambda: last_value(watch.since(gm), IRLED) == "1", 3)
     result(ok and ev_ok, "zero exposure: manual override still actuates", str(r))
+    ric.stop()
+
+
+def scenario_readback_late(stub, watch):
+    """A HAL that answers nothing until its first frame (Infinity6C says
+    "busy" until its 3A runs) is not a HAL without a readback: a few
+    empty polls at start must not be reported as one, and the dark scene
+    that follows must still drive night. A readback that does go missing
+    long enough to be reported is reported back when it returns."""
+    dark = dict(luma=3, gain=1000, ev=0, valid_mask=EXPOSURE_VALID_AE_LUMA)
+    empty = dict(luma=0, gain=0, ev=0, valid_mask=0)
+    stub.set_scene_sequence([empty] * 3 + [dark])
+    ric = Ric("readback-late", LUMA_CONF)
+    if not ric.wait_running():
+        result(False, "readback-late: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    mm = stub.mark()
+    ok = wait_for(lambda: "night" in stub.modes_since(mm), 6)
+    result(ok, "readback late by 3 polls: the dark scene drives night",
+           str(stub.modes_since(mm)))
+    result("no valid gain, luma or ev" not in ric.read_log(),
+           "readback late by 3 polls is not reported missing",
+           ric.read_log()[-300:])
+    ric.stop()
+
+    stub.set_scene_sequence([empty] * 15 + [dark])
+    ric = Ric("readback-back", LUMA_CONF)
+    if not ric.wait_running():
+        result(False, "readback-back: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    mm = stub.mark()
+    ok = wait_for(lambda: "night" in stub.modes_since(mm), 8)
+    log = ric.read_log()
+    warned = "no valid gain, luma or ev" in log
+    back = "exposure readback from rvd is back" in log
+    result(ok and warned and back,
+           "readback missing 15 polls: warned, said it is back, then night",
+           "night=%s warned=%s back=%s" % (ok, warned, back))
     ric.stop()
 
 
@@ -1362,6 +2282,68 @@ def scenario_gain_trigger(stub, watch):
     ok = ok and wait_for(lambda: "day" in stub.modes_since(mm), 4)
     result(ok, "gain-trigger: day_threshold retunes live",
            str(stub.modes_since(mm)))
+    ric.stop()
+
+
+def scenario_gain_ceiling(stub, watch):
+    """A sensor whose AE tops out below night_gain (os02n10: 67584 under
+    the 80000 default): gain pinned at its peak for a few polls is the
+    ceiling, and a dim scene that luma alone keeps in day goes to night
+    there. A pin below the 64x floor is ordinary AE settling, not a
+    ceiling."""
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("ceiling", LUMA_CONF)
+    if not ric.wait_running():
+        result(False, "gain ceiling: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+
+    # settled AE at 40x, luma over night_luma: no ceiling, stays day
+    mm = stub.mark()
+    stub.set_scene(luma=30, gain=10240, ev=60000)
+    time.sleep(3.5)
+    result("night" not in stub.modes_since(mm),
+           "gain ceiling: a pin under 64x stays day", str(stub.modes_since(mm)))
+    st = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "status"})
+    result("gain_ceiling" not in (st or {}), "gain ceiling: none learned under the floor",
+           str(st))
+
+    # out of gain at 264x, luma still over night_luma: night at the ceiling
+    mm = stub.mark()
+    stub.set_scene(luma=30, gain=67584, ev=100000)
+    ok = wait_for(lambda: "night" in stub.modes_since(mm), 6)
+    result(ok, "gain ceiling: a dim scene at the AE ceiling goes to night",
+           ric.read_log()[-400:])
+    st = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "status"})
+    result((st or {}).get("gain_ceiling") == 67584, "gain ceiling: status reports 67584",
+           str(st))
+    result("AE gain ceiling 67584" in ric.read_log(), "gain ceiling: logged once learned",
+           ric.read_log()[-300:])
+
+    ric.stop()
+
+
+def scenario_gain_ceiling_night(stub, watch):
+    """Night mode caps the AE lower (dual os02n10: 23892 at night, 67584
+    in day). A pin seen only at night is not the day ceiling: learning it
+    would fire the day-side gain trigger far too early."""
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("ceilnight", LUMA_CONF)
+    if not ric.wait_running():
+        result(False, "ceiling at night: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+    mm = stub.mark()
+    stub.set_scene(luma=5, gain=12000, ev=100000)  # dark by luma, no day pin
+    ok = wait_for(lambda: "night" in stub.modes_since(mm), 4)
+    result(ok, "ceiling at night: dusk by luma", str(stub.modes_since(mm)))
+    stub.set_scene(luma=5, gain=23892, ev=100000)
+    time.sleep(2.5)
+    st = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "status"})
+    result("gain_ceiling" not in (st or {}), "ceiling at night: a night pin is not learned",
+           str(st))
     ric.stop()
 
 
@@ -2007,6 +2989,65 @@ def scenario_night_fps(stub, watch):
     ric.stop()
 
 
+def scenario_mode_slow(stub, watch):
+    """rvd busy past ric's timeout on a switch (a T23 dual-camera night
+    switch holds rvd's control thread): ric says so and sends the mode
+    again once rvd answers, once, not in a loop."""
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("modeslow", LUMA_CONF)
+    if not ric.wait_running():
+        result(False, "mode-slow: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+
+    mm = stub.mark()
+    stub.mode_delay_once = 3.0
+    stub.set_scene(luma=5, gain=20000, ev=100000)
+    ok = wait_for(lambda: stub.modes_since(mm).count("night") >= 2, 10)
+    result(ok, "mode-slow: night sent again after rvd answers", str(stub.modes_since(mm)))
+    result("ISP night mode: no answer from rvd" in ric.read_log(),
+           "mode-slow: the missing answer is logged", ric.read_log()[-300:])
+    time.sleep(2.0)
+    result(stub.modes_since(mm).count("night") == 2, "mode-slow: sent again once, no loop",
+           str(stub.modes_since(mm)))
+    ric.stop()
+
+
+def scenario_mode_refused(stub, watch):
+    """rvd refusing a switch (T32 with no night bin stays in day) is
+    logged with its reason; an accepted switch logs nothing."""
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("moderefused", LUMA_CONF)
+    if not ric.wait_running():
+        result(False, "mode-refused: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+
+    mm = stub.mark()
+    stub.set_scene(luma=5, gain=20000, ev=100000)
+    wait_for(lambda: "night" in stub.modes_since(mm), 4)
+    time.sleep(0.3)
+    result("mode not applied" not in ric.read_log(),
+           "mode-refused: an accepted switch logs no warning",
+           ric.read_log()[-300:])
+
+    # the night gain baseline must be sampled from the night scene
+    wait_for(lambda: "night baseline: gain=20000" in ric.read_log(), 4)
+    stub.mode_error = True
+    mm = stub.mark()
+    stub.set_scene(luma=5, gain=4000, ev=100000)
+    asked = wait_for(lambda: "day" in stub.modes_since(mm), 4)
+    result(asked, "mode-refused: dawn asks rvd for day", ric.read_log()[-300:])
+    ok = wait_for(lambda: "ISP day mode not applied" in ric.read_log(), 4)
+    stub.mode_error = False
+    result(ok, "mode-refused: a refused switch is warned", ric.read_log()[-300:])
+    result("did not change" in ric.read_log(),
+           "mode-refused: the warning carries rvd's reason", ric.read_log()[-300:])
+    ric.stop()
+
+
 def scenario_photo_interference(stub, watch):
     """After a ratio-path day trigger the photo machine watches for a
     false day. A rise in ev (darker again) past the interference band
@@ -2468,10 +3509,891 @@ def scenario_live_trigger_switch(stub, watch):
     ric.stop()
 
 
+def scenario_luma_day_gain_gate(stub, watch):
+    """Luma alone must not declare day in a scene the day side rejects
+    at once: at ceiling gain AE still lifts a dim room's luma over
+    night_luma. With no IR bank lit the luma day test runs, but only
+    once gain is at or under half of night_gain."""
+    conf = LUMA_CONF + "ir850 = false\nir940 = false\n"
+    stub.set_scene(luma=70, gain=4500, ev=1200000)
+    ric = Ric("lumagate", conf)
+    if not ric.wait_running():
+        result(False, "luma-gate: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+
+    mm = stub.mark()
+    stub.set_scene(luma=6, gain=8192, ev=50000000)
+    if not wait_for(lambda: "night" in stub.modes_since(mm), 4):
+        result(False, "luma-gate: night entry", str(stub.modes_since(mm)))
+        ric.stop()
+        return
+    time.sleep((3 + 3) * POLL_MS / 1000.0)  # cooldown -> baseline
+
+    # dim room: luma over night_luma (20), gain over half of night_gain
+    mm2 = stub.mark()
+    stub.set_scene(luma=30, gain=60000, ev=50000000)
+    time.sleep(8 * POLL_MS / 1000.0)
+    result("day" not in stub.modes_since(mm2),
+           "luma-gate: luma at ceiling gain does not declare day",
+           str(stub.modes_since(mm2)))
+    # the same luma with gain at half of night_gain is a day
+    stub.set_scene(luma=30, gain=40000, ev=50000000)
+    ok = wait_for(lambda: "day" in stub.modes_since(mm2), 4)
+    result(ok, "luma-gate: luma declares day once gain is at half of night_gain",
+           ric.read_log()[-300:])
+    time.sleep((3 + 2) * POLL_MS / 1000.0)
+    result("day verification failed" not in ric.read_log()
+           and "night" not in stub.modes_since(mm2),
+           "luma-gate: that day passes its verification and holds",
+           str(stub.modes_since(mm2)))
+    ric.stop()
+
+
+def scenario_day_verify_gain(stub, watch):
+    """The post-switch verification reverts on either half of the night
+    test, not on luma only: a day whose scene then reads gain over
+    night_gain with luma still over night_luma is taken back at the
+    verification, with the backoff, instead of two polls later without
+    one."""
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("verifygain", LUMA_CONF)
+    if not ric.wait_running():
+        result(False, "verify-gain: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+
+    mm = stub.mark()
+    stub.set_scene(luma=5, gain=20000, ev=100000)
+    if not wait_for(lambda: "night" in stub.modes_since(mm), 4):
+        result(False, "verify-gain: night entry", str(stub.modes_since(mm)))
+        ric.stop()
+        return
+    time.sleep((3 + 3) * POLL_MS / 1000.0)  # cooldown -> baseline 20000
+
+    mm2 = stub.mark()
+    stub.set_scene(luma=5, gain=4000, ev=100000)  # ratio day
+    if not wait_for(lambda: "day" in stub.modes_since(mm2), 4):
+        result(False, "verify-gain: ratio day", ric.read_log()[-300:])
+        ric.stop()
+        return
+    # IR off: luma holds over night_luma, gain runs over night_gain
+    stub.set_scene(luma=30, gain=90000, ev=100000)
+    ok = wait_for(lambda: "day verification failed" in ric.read_log(), 3)
+    result(ok and "gain 90000/80000" in ric.read_log(),
+           "verify-gain: the gain half fails the verification",
+           ric.read_log()[-400:])
+    ok = wait_for(lambda: "night" in stub.modes_since(mm2), 3)
+    result(ok, "verify-gain: the day is reverted", str(stub.modes_since(mm2)))
+    ric.stop()
+
+
+def scenario_day_trial(stub, watch):
+    """A day the night test takes back within RIC_DAY_LOCKOUT_FIRST (30)
+    polls failed as surely as one the verification caught, since AE can
+    still be walking when the verification samples: it arms the same
+    lockout. A day that outlives its trial is not a failure, and the
+    night after it arms nothing."""
+    poll = 100
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("daytrial", LUMA_CONF, poll_ms=poll)
+    if not ric.wait_running():
+        result(False, "day-trial: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+
+    def night(tag):
+        mark = stub.mark()
+        stub.set_scene(luma=5, gain=20000, ev=100000)
+        if not wait_for(lambda: "night" in stub.modes_since(mark), 4):
+            result(False, "day-trial: %s" % tag, str(stub.modes_since(mark)))
+            return False
+        time.sleep(8 * poll / 1000.0)  # cooldown -> baseline 20000
+        return True
+
+    def ratio_day(mark):
+        stub.set_scene(luma=60, gain=4000, ev=100000)
+        return wait_for(lambda: "day" in stub.modes_since(mark), 6)
+
+    if not night("night entry"):
+        ric.stop()
+        return
+    mm = stub.mark()
+    if not ratio_day(mm):
+        result(False, "day-trial: first day", ric.read_log()[-300:])
+        ric.stop()
+        return
+    # the verification (3 polls in) sees a bright scene and passes; the
+    # scene goes dark right after it, so the day lasts a handful of polls
+    time.sleep(5 * poll / 1000.0)
+    if not night("short day taken back"):
+        ric.stop()
+        return
+    result(ric.read_log().count("day lasted only") == 1,
+           "day-trial: a day taken back inside its trial is named",
+           ric.read_log()[-400:])
+    mm2 = stub.mark()
+    stub.set_scene(luma=60, gain=4000, ev=100000)
+    time.sleep(12 * poll / 1000.0)
+    result("day" not in stub.modes_since(mm2),
+           "day-trial: the next day attempt is held off",
+           str(stub.modes_since(mm2)))
+    ok = wait_for(lambda: "day" in stub.modes_since(mm2), 5)
+    result(ok, "day-trial: the lockout ends and the day is taken",
+           ric.read_log()[-300:])
+
+    # this day outlives the trial; the night after it arms nothing
+    time.sleep((30 + 8) * poll / 1000.0)
+    if not night("night after a day that stuck"):
+        ric.stop()
+        return
+    result(ric.read_log().count("day lasted only") == 1,
+           "day-trial: a day that outlived its trial is not a failure",
+           ric.read_log()[-400:])
+    ric.stop()
+
+
+def scenario_poll_cadence(stub, watch):
+    """Poll-counted delays must not shrink while a client is asking. A
+    control request wakes the main loop's wait early, and polling on
+    every wake let back-to-back status requests run a 5-poll debounce in
+    a fraction of a second. Under the same hammering the debounce must
+    take its five poll intervals, and still complete: requests that
+    never stop must not starve the poll either."""
+    conf = LUMA_CONF.replace("hysteresis_sec = 2", "hysteresis_sec = 5")
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("cadence", conf)
+    if not ric.wait_running():
+        result(False, "cadence: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+
+    mm = stub.mark()
+    stub.set_scene(luma=5, gain=500, ev=4000)
+    t0 = time.monotonic()
+    asked = 0
+    # 5 polls of 200 ms: the fifth dark poll cannot come before 0.8 s
+    while time.monotonic() - t0 < 0.6:
+        ric_status()
+        asked += 1
+    result("night" not in stub.modes_since(mm) and asked >= 10,
+           "cadence: back-to-back requests do not shorten the debounce",
+           "requests=%d modes=%s" % (asked, stub.modes_since(mm)))
+    while "night" not in stub.modes_since(mm) and time.monotonic() - t0 < 4:
+        ric_status()
+        asked += 1
+    took = time.monotonic() - t0
+    result("night" in stub.modes_since(mm) and took < 2.0,
+           "cadence: the debounce completes on time under constant requests",
+           "took=%.2fs requests=%d" % (took, asked))
+    ric.stop()
+
+
+def scenario_pwm_dusk_dawn(stub, watch):
+    """An IR bank on a PWM output, with no pin at all. A fresh channel
+    (period 0) is parked dark in the one order a kernel takes -- the
+    period before any duty -- then dusk lights it at full duty and dawn
+    puts it out at duty 0 with the channel still enabled. The 850 pin
+    the device file offers is never consulted: raptor.conf set the bank."""
+    pw = watch.pwm
+    pwm_reset(PWM_IRLED)
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    gm, pm = watch.mark(), pw.mark()
+    ric = Ric("pwmduskdawn", PWM_CONF)
+    if not ric.wait_running():
+        result(False, "pwm: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+    ev = pw.since(pm)
+    park = [(n, c) for _, p, n, c in ev if p == PWM_IRLED][:3]
+    result(park == [("period", "50000"), ("duty_cycle", "0"), ("enable", "1")],
+           "pwm: fresh channel parked dark, period first", str(ev))
+    result(pwm_attr(ev, None, "export") == [],
+           "pwm: a channel that is there is not exported again", str(ev))
+    result("pwm_irled=%d" % PWM_IRLED in ric.read_log(),
+           "pwm: startup line names the channel", ric.read_log()[-300:])
+
+    pm2, mm = pw.mark(), stub.mark()
+    stub.set_scene(luma=5, gain=20000, ev=100000)
+    ok = wait_for(lambda: "night" in stub.modes_since(mm), 4)
+    result(ok, "pwm dusk: luma below threshold switches to night",
+           ric.read_log()[-300:])
+    result(wait_duty(pw, pm2, PWM_IRLED, "50000"),
+           "pwm dusk: bank lit at the full period", str(pw.since(pm2)))
+
+    time.sleep((3 + 1) * POLL_MS / 1000.0)
+    pm3, mm = pw.mark(), stub.mark()
+    stub.set_scene(luma=5, gain=4000, ev=100000)
+    ok = wait_for(lambda: "day" in stub.modes_since(mm), 4)
+    result(ok, "pwm dawn: gain ratio switches back to day", ric.read_log()[-300:])
+    result(wait_duty(pw, pm3, PWM_IRLED, "0"),
+           "pwm dawn: bank dark at duty 0", str(pw.since(pm3)))
+
+    ev = pw.since(pm)
+    result(set(pwm_attr(ev, PWM_IRLED, "enable")) == {"1"},
+           "pwm: channel left enabled through dark", str(ev))
+    bad = pwm_illegal_write(ev, PWM_IRLED, 0, 0)
+    result(bad is None, "pwm: every write is one the kernel takes", str(bad))
+    result(gpio_touched(watch, gm, IRLED) == [],
+           "pwm: no GPIO is exported or driven for the bank",
+           str(gpio_touched(watch, gm, IRLED)))
+    ric.stop()
+
+
+def scenario_pwm_level(stub, watch):
+    """A level other than 100, on a channel a previous run left lit with
+    a longer period: the park must go duty 0 first (the new period is
+    shorter than the duty in force), and lit is level percent of the
+    period."""
+    pw = watch.pwm
+    pwm_reset(PWM_IRLED, period=100000, duty=80000, enable=1)
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    pm = pw.mark()
+    ric = Ric("pwmlevel", PWM_CONF + "pwm_irled_level = 40\n")
+    if not ric.wait_running():
+        result(False, "pwm-level: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+    ev = pw.since(pm)
+    park = [(n, c) for _, p, n, c in ev if p == PWM_IRLED][:3]
+    result(park == [("duty_cycle", "0"), ("period", "50000"), ("enable", "1")],
+           "pwm-level: lit channel parked dark, duty before the shorter period",
+           str(ev))
+
+    pm2, mm = pw.mark(), stub.mark()
+    stub.set_scene(luma=5, gain=20000, ev=100000)
+    ok = wait_for(lambda: "night" in stub.modes_since(mm), 4)
+    result(ok and wait_duty(pw, pm2, PWM_IRLED, "20000"),
+           "pwm-level: night lights the bank at 40% of the period",
+           str(pw.since(pm2)))
+    bad = pwm_illegal_write(pw.since(pm), PWM_IRLED, 100000, 80000)
+    result(bad is None, "pwm-level: no duty above the period in force", str(bad))
+    ric.stop()
+
+
+def scenario_pwm_manual(stub, watch):
+    """The manual and policy verbs treat a PWM bank as a bank: ir850
+    on|off drive it alone, the ir850 enable flag is live at night, a
+    forced mode reasserts it, and a bank with neither a pin nor a
+    channel still answers with an error."""
+    pw = watch.pwm
+    pwm_reset(PWM_IRLED)
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("pwmmanual", PWM_CONF)
+    if not ric.wait_running():
+        result(False, "pwm-manual: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+
+    pm, mm = pw.mark(), stub.mark()
+    r = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "ir850", "value": "on"})
+    ok = r is not None and r.get("status") == "ok" and r.get("mode") == "auto"
+    result(ok and wait_duty(pw, pm, PWM_IRLED, "50000"),
+           "pwm-manual: ir850 on lights the bank alone",
+           "resp=%s events=%s" % (r, pw.since(pm)))
+    pm = pw.mark()
+    r = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "ir850", "value": "off"})
+    ok = r is not None and r.get("status") == "ok"
+    result(ok and wait_duty(pw, pm, PWM_IRLED, "0"),
+           "pwm-manual: ir850 off puts it out",
+           "resp=%s events=%s" % (r, pw.since(pm)))
+    result(stub.modes_since(mm) == [],
+           "pwm-manual: no ISP call, no mode change", str(stub.modes_since(mm)))
+
+    r = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "ir940", "value": "on"})
+    result(r is not None and r.get("status") == "error"
+           and "pin or PWM channel" in json.dumps(r),
+           "pwm-manual: a bank with neither is an error that says so", str(r))
+
+    pm = pw.mark()
+    r = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "mode", "value": "night"})
+    ok = r is not None and r.get("state") == "night"
+    result(ok and wait_duty(pw, pm, PWM_IRLED, "50000"),
+           "pwm-manual: forced night lights the bank",
+           "resp=%s events=%s" % (r, pw.since(pm)))
+    pm = pw.mark()
+    r = ctrl_cmd(RUN_DIR + "/ric.sock",
+                 {"cmd": "set-threshold", "key": "ir850", "value": 0})
+    ok = r is not None and r.get("status") == "ok"
+    result(ok and wait_duty(pw, pm, PWM_IRLED, "0"),
+           "pwm-manual: disabling ir850 mid-night drops the bank now",
+           "resp=%s events=%s" % (r, pw.since(pm)))
+    pm = pw.mark()
+    r = ctrl_cmd(RUN_DIR + "/ric.sock",
+                 {"cmd": "set-threshold", "key": "ir850", "value": 1})
+    ok = r is not None and r.get("status") == "ok"
+    result(ok and wait_duty(pw, pm, PWM_IRLED, "50000"),
+           "pwm-manual: re-enabling lights it back",
+           "resp=%s events=%s" % (r, pw.since(pm)))
+    pm = pw.mark()
+    r = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "mode", "value": "day"})
+    ok = r is not None and r.get("state") == "day"
+    result(ok and wait_duty(pw, pm, PWM_IRLED, "0"),
+           "pwm-manual: forced day puts it out",
+           "resp=%s events=%s" % (r, pw.since(pm)))
+    ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "mode", "value": "auto"})
+    ric.stop()
+
+
+def scenario_pwm_probe(stub, watch):
+    """The luma trigger counts a PWM bank as a lit bank: the probe-dawn
+    case (gain dip under a compressed-gain night baseline) lifts it for
+    an ambient sample exactly as it lifts a pin, and the bank stays out
+    through the day switch."""
+    pw = watch.pwm
+    pwm_reset(PWM_IRLED)
+    stub.set_scene(luma=70, gain=4500, ev=1200000)
+    ric = Ric("pwmprobe", PWM_CONF)
+    if not ric.wait_running():
+        result(False, "pwm-probe: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+
+    mm = stub.mark()
+    stub.set_scene(luma=6, gain=8192, ev=50000000)
+    if not wait_for(lambda: "night" in stub.modes_since(mm), 4):
+        result(False, "pwm-probe: night entry", str(stub.modes_since(mm)))
+        ric.stop()
+        return
+    stub.set_scene(luma=72, gain=1300, ev=370000)
+    time.sleep((3 + 2) * POLL_MS / 1000.0)  # cooldown -> baseline 1300
+
+    pm, mm = pw.mark(), stub.mark()
+    stub.set_scene(luma=73, gain=1024, ev=290000)
+    ok = wait_for(lambda: pwm_last(pw.since(pm), PWM_IRLED) == "0", 3)
+    result(ok, "pwm-probe: gain dip lifts the PWM bank for an ambient sample",
+           str(pw.since(pm)))
+    stub.set_scene(luma=95, gain=2500, ev=800000)
+    ok = wait_for(lambda: "day" in stub.modes_since(mm), 4)
+    result(ok, "pwm-probe: ambient luma switches to day", ric.read_log()[-300:])
+    result(pwm_last(pw.since(pm), PWM_IRLED) == "0",
+           "pwm-probe: bank stays out through the day switch", str(pw.since(pm)))
+    ric.stop()
+
+
+def scenario_pwm_discovery(stub, watch):
+    """thingino.json decides the bank's kind. An ir850 object with a
+    pwm_channel and no pin is a PWM bank at its pwm_level, with no
+    complaint about the missing pin. An object that has a pin stays a
+    GPIO bank whatever PWM keys ride along. A 940-only PWM board lights
+    by default like any only bank. An object with neither keeps the
+    warning and the bank stays absent."""
+    pw = watch.pwm
+    orig = open("/etc/thingino.json").read()
+    ircut = "%d %d" % (IRCUT1, IRCUT2)
+    try:
+        with open("/etc/thingino.json", "w") as f:
+            json.dump({"gpio": {"ircut": ircut, "ir850": {
+                "pwm_channel": PWM_IRLED, "pwm_level": 60,
+                "active_on_boot": False}}}, f)
+        pwm_reset(PWM_IRLED)
+        stub.set_scene(luma=120, gain=500, ev=4000)
+        gm = watch.mark()
+        ric = Ric("pwmdiscover", DISCOVER_CONF)
+        if not ric.wait_running():
+            result(False, "pwm-discovery: ric start", "no 'ric running'")
+            ric.stop()
+            return
+        log = ric.read_log()
+        ok = ("ir850 from /etc/thingino.json: PWM channel %d, lit at 60%%" % PWM_IRLED
+              in log)
+        result(ok, "pwm-discovery: channel and level resolved from thingino.json",
+               log[:500])
+        result("no usable" not in log,
+               "pwm-discovery: no missing-pin warning for a PWM bank", log[:500])
+        time.sleep(0.3)
+        pm, mm = pw.mark(), stub.mark()
+        stub.set_scene(luma=5, gain=20000, ev=100000)
+        ok = wait_for(lambda: "night" in stub.modes_since(mm), 4)
+        result(ok and wait_duty(pw, pm, PWM_IRLED, "30000"),
+               "pwm-discovery: discovered bank lights at its pwm_level",
+               str(pw.since(pm)))
+        result(gpio_touched(watch, gm, IRLED) == [],
+               "pwm-discovery: no GPIO is exported or driven for the bank",
+               str(gpio_touched(watch, gm, IRLED)))
+        ric.stop()
+
+        # a pin makes it a GPIO bank, exactly as before the PWM keys existed
+        with open("/etc/thingino.json", "w") as f:
+            json.dump({"gpio": {"ircut": ircut, "ir850": {
+                "pin": IRLED, "pwm_channel": PWM_IRLED, "pwm_level": 60}}}, f)
+        pwm_reset(PWM_IRLED)
+        stub.set_scene(luma=120, gain=500, ev=4000)
+        pm = pw.mark()
+        ric = Ric("pwmpinwins", DISCOVER_CONF)
+        if not ric.wait_running():
+            result(False, "pwm-discovery: pin-object ric start", "no 'ric running'")
+            ric.stop()
+            return
+        time.sleep(0.3)
+        gm, mm = watch.mark(), stub.mark()
+        stub.set_scene(luma=5, gain=20000, ev=100000)
+        ok = wait_for(lambda: "night" in stub.modes_since(mm), 4)
+        result(ok and wait_last(watch, gm, IRLED, "1"),
+               "pwm-discovery: an object with a pin is still driven as a GPIO",
+               str(watch.since(gm)))
+        result(pw.since(pm) == [] and "PWM channel" not in ric.read_log(),
+               "pwm-discovery: its pwm_channel and pwm_level are ignored",
+               str(pw.since(pm)))
+        ric.stop()
+
+        # the only bank a board has lights by default, PWM or not; polarity
+        # is a pin's property and is refused aloud, not applied
+        with open("/etc/thingino.json", "w") as f:
+            json.dump({"gpio": {"ircut": ircut, "ir940": {
+                "pwm_channel": PWM_IRLED2, "active_low": True}}}, f)
+        pwm_reset(PWM_IRLED2)
+        stub.set_scene(luma=120, gain=500, ev=4000)
+        ric = Ric("pwm940only", DISCOVER_CONF)
+        if not ric.wait_running():
+            result(False, "pwm-discovery: 940-only ric start", "no 'ric running'")
+            ric.stop()
+            return
+        result("ir940 is on PWM channel %d: active_low" % PWM_IRLED2 in ric.read_log(),
+               "pwm-discovery: active_low on a PWM bank is named as ignored",
+               ric.read_log()[:500])
+        time.sleep(0.3)
+        pm, mm = pw.mark(), stub.mark()
+        stub.set_scene(luma=5, gain=20000, ev=100000)
+        ok = wait_for(lambda: "night" in stub.modes_since(mm), 4)
+        result(ok and wait_duty(pw, pm, PWM_IRLED2, "50000"),
+               "pwm-discovery: a 940-only PWM bank lights by default, uninverted",
+               str(pw.since(pm)))
+        ric.stop()
+
+        # neither a pin nor a channel: today's warning, today's absent bank
+        with open("/etc/thingino.json", "w") as f:
+            json.dump({"gpio": {"ircut": ircut,
+                                "ir850": {"active_on_boot": False}}}, f)
+        stub.set_scene(luma=120, gain=500, ev=4000)
+        pm = pw.mark()
+        ric = Ric("pwmneither", DISCOVER_CONF)
+        if not ric.wait_running():
+            result(False, "pwm-discovery: empty-object ric start", "no 'ric running'")
+            ric.stop()
+            return
+        result('gpio.ir850 object carries no usable "pin"' in ric.read_log(),
+               "pwm-discovery: an object with neither keeps the warning",
+               ric.read_log()[:500])
+        r = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "ir850", "value": "on"})
+        result(r is not None and r.get("status") == "error" and pw.since(pm) == [],
+               "pwm-discovery: a bank with neither still answers with an error",
+               "resp=%s events=%s" % (r, pw.since(pm)))
+        ric.stop()
+    finally:
+        with open("/etc/thingino.json", "w") as f:
+            f.write(orig)
+
+
+def scenario_pwm_config_wins(stub, watch):
+    """raptor.conf is authoritative for a PWM bank as it is for a pin:
+    an explicit channel is driven and the discovered one left alone, an
+    explicit level beats the device file's pwm_level, and a bank given
+    both a pin and a channel is driven by PWM with one warning."""
+    pw = watch.pwm
+    orig = open("/etc/thingino.json").read()
+    try:
+        with open("/etc/thingino.json", "w") as f:
+            json.dump({"gpio": {"ircut": "%d %d" % (IRCUT1, IRCUT2), "ir850": {
+                "pwm_channel": PWM_IRLED, "pwm_level": 60}}}, f)
+        pwm_reset(PWM_IRLED)
+        pwm_reset(PWM_ALT)
+        stub.set_scene(luma=120, gain=500, ev=4000)
+        pm = pw.mark()
+        ric = Ric("pwmconfch", DISCOVER_CONF + "pwm_irled = %d\n" % PWM_ALT)
+        if not ric.wait_running():
+            result(False, "pwm-config: ric start", "no 'ric running'")
+            ric.stop()
+            return
+        time.sleep(0.3)
+        mm = stub.mark()
+        stub.set_scene(luma=5, gain=20000, ev=100000)
+        ok = wait_for(lambda: "night" in stub.modes_since(mm), 4)
+        result(ok and wait_duty(pw, pm, PWM_ALT, "50000"),
+               "pwm-config: the configured channel is driven, at its own level",
+               str(pw.since(pm)))
+        result([e for e in pw.since(pm) if e[1] == PWM_IRLED] == [],
+               "pwm-config: the discovered channel is left alone",
+               str(pw.since(pm)))
+        ric.stop()
+
+        pwm_reset(PWM_IRLED)
+        stub.set_scene(luma=120, gain=500, ev=4000)
+        ric = Ric("pwmconflvl", DISCOVER_CONF + "pwm_irled_level = 25\n")
+        if not ric.wait_running():
+            result(False, "pwm-config: level ric start", "no 'ric running'")
+            ric.stop()
+            return
+        time.sleep(0.3)
+        pm, mm = pw.mark(), stub.mark()
+        stub.set_scene(luma=5, gain=20000, ev=100000)
+        ok = wait_for(lambda: "night" in stub.modes_since(mm), 4)
+        result(ok and wait_duty(pw, pm, PWM_IRLED, "12500"),
+               "pwm-config: an explicit level beats the discovered pwm_level",
+               str(pw.since(pm)))
+        ric.stop()
+    finally:
+        with open("/etc/thingino.json", "w") as f:
+            f.write(orig)
+
+    # both a pin and a channel from raptor.conf, plus a stale polarity flag
+    pwm_reset(PWM_IRLED)
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    gm, pm = watch.mark(), pw.mark()
+    conf = LUMA_CONF + "pwm_irled = %d\ngpio_irled_active_low = true\n" % PWM_IRLED
+    ric = Ric("pwmboth", conf)
+    if not ric.wait_running():
+        result(False, "pwm-config: pin-and-channel ric start", "no 'ric running'")
+        ric.stop()
+        return
+    log = ric.read_log()
+    result(log.count("ir850 has both gpio_irled") == 1,
+           "pwm-config: pin and channel together warn once", log[:500])
+    result("not applied to a PWM bank" in log,
+           "pwm-config: active_low on a PWM bank is named as ignored", log[:500])
+    r = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "mode", "value": "night"})
+    ok = r is not None and r.get("state") == "night"
+    result(ok and wait_duty(pw, pm, PWM_IRLED, "50000"),
+           "pwm-config: the channel wins and lights uninverted",
+           "resp=%s events=%s" % (r, pw.since(pm)))
+    result(gpio_touched(watch, gm, IRLED) == [],
+           "pwm-config: the losing pin is neither exported nor driven",
+           str(gpio_touched(watch, gm, IRLED)))
+    ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "mode", "value": "auto"})
+    ric.stop()
+
+
+def scenario_pwm_failure(stub, watch):
+    """A PWM channel that fails must cost a warning, not the daemon, as
+    a GPIO does: the 850 channel's duty_cycle becomes /dev/full (opens,
+    every write fails ENOSPC) and the 940 bank names a channel that does
+    not exist, so ric exports it and then finds nothing to open. Both
+    are named in the log and the transition still completes."""
+    pw = watch.pwm
+    pwm_reset(PWM_IRLED)
+    duty = "%s/pwm%d/duty_cycle" % (PWM_CHIP, PWM_IRLED)
+    os.unlink(duty)
+    os.symlink("/dev/full", duty)
+    try:
+        stub.set_scene(luma=120, gain=500, ev=4000)
+        pm = pw.mark()
+        conf = PWM_CONF + "pwm_irled2 = %d\nir940 = true\n" % PWM_ABSENT
+        ric = Ric("pwmfail", conf)
+        if not ric.wait_running():
+            result(False, "pwm-failure: ric start", "no 'ric running'")
+            ric.stop()
+            return
+        time.sleep(0.5)
+        result(pwm_attr(pw.since(pm), None, "export") == [str(PWM_ABSENT)],
+               "pwm-failure: only the missing channel is exported",
+               str(pw.since(pm)))
+        mm = stub.mark()
+        stub.set_scene(luma=5, gain=20000, ev=100000)
+        ok = wait_for(lambda: "night" in stub.modes_since(mm), 4)
+        result(ok, "pwm-failure: transition still completes",
+               str(stub.modes_since(mm)))
+        log = ric.read_log()
+        result("pwm %d duty_cycle=50000: write failed" % PWM_IRLED in log,
+               "pwm-failure: a failing write is named", log[-300:])
+        result("pwm %d period: cannot open" % PWM_ABSENT in log
+               and "pwm %d duty_cycle: cannot open" % PWM_ABSENT in log,
+               "pwm-failure: a channel that will not open is named", log[-300:])
+        r = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "ir850", "value": "on"})
+        result(r is not None and r.get("status") == "error"
+               and "PWM write failed" in json.dumps(r),
+               "pwm-failure: a manual ir850 on that cannot be written is an error",
+               str(r))
+        r = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "ir940", "value": "on"})
+        result(r is not None and r.get("status") == "error"
+               and "PWM write failed" in json.dumps(r),
+               "pwm-failure: so is a manual ir940 on a channel that will not open",
+               str(r))
+        s = ric_status()
+        result(s is not None and s.get("status") == "ok",
+               "pwm-failure: daemon healthy after the storm", str(s))
+        ric.stop()
+    finally:
+        pwm_reset(PWM_IRLED)
+
+
+# PWM_CONF with a three-rung IR level ladder: 5000, 20000 and 50000 ns of
+# the 50000 ns period.
+LADDER_CONF = PWM_CONF + "ir_levels = 10,40,100\nir_step_gain = 16000\n"
+
+
+def scenario_ladder_night(stub, watch):
+    """The IR level ladder through one night and into the next. Dusk
+    lights the first level. A settled reading still over ir_step_gain
+    climbs instead of becoming the baseline; the baseline is sampled on
+    the rung the night settles on. A brighter scene never steps down. A
+    scene that darkens later climbs after hysteresis_sec polls, and the
+    climb re-arms the cooldown: a reading that would be day against the
+    old baseline is resampled instead. The top level ends the climb,
+    and the next night starts on the first level again."""
+    pw = watch.pwm
+    pwm_reset(PWM_IRLED)
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    # no ambient probes here: the dips this scenario makes are its own
+    ric = Ric("ladder", LADDER_CONF + "probe_gain_pct = 0\n")
+    if not ric.wait_running():
+        result(False, "ladder: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+
+    pm, mm = pw.mark(), stub.mark()
+    stub.set_scene(luma=5, gain=20000, ev=100000)  # dark, also on 10% IR
+    ok = wait_for(lambda: "night" in stub.modes_since(mm), 4)
+    result(ok and wait_duty(pw, pm, PWM_IRLED, "5000"),
+           "ladder: night starts on the first level", str(pw.since(pm)))
+    ok = wait_duty(pw, pm, PWM_IRLED, "20000", 6)
+    stub.set_scene(luma=5, gain=12000, ev=100000)  # 40% does the job
+    result(ok and "night baseline:" not in ric.read_log(),
+           "ladder: a settled reading over ir_step_gain climbs instead of "
+           "becoming the baseline", ric.read_log()[-400:])
+    ok = wait_for(lambda: "night baseline: gain=12000" in ric.read_log(), 5)
+    result(ok, "ladder: the baseline is sampled on the rung the night settles on",
+           ric.read_log()[-400:])
+
+    pm2, mm2 = pw.mark(), stub.mark()
+    stub.set_scene(luma=5, gain=6000, ev=100000)  # brighter, not day (> 25%)
+    time.sleep(8 * POLL_MS / 1000.0)
+    result(pwm_attr(pw.since(pm2), PWM_IRLED, "duty_cycle") == []
+           and "day" not in stub.modes_since(mm2),
+           "ladder: a brighter scene does not step down", str(pw.since(pm2)))
+
+    stub.set_scene(luma=5, gain=30000, ev=100000)  # darkens later
+    ok = wait_duty(pw, pm2, PWM_IRLED, "50000", 4)
+    # Lit by 100% the scene reads 2000 at once: a day against the old
+    # baseline (25% of 30000), a night against one sampled on this rung.
+    mm3 = stub.mark()
+    stub.set_scene(luma=5, gain=2000, ev=100000)
+    result(ok, "ladder: a scene that darkens later climbs after hysteresis",
+           str(pw.since(pm2)))
+    ok = wait_for(lambda: "night baseline: gain=2000" in ric.read_log(), 5)
+    time.sleep(4 * POLL_MS / 1000.0)
+    result(ok and "day" not in stub.modes_since(mm3),
+           "ladder: the climb re-arms the cooldown and resamples the baseline",
+           "modes=%s log=%s" % (stub.modes_since(mm3), ric.read_log()[-300:]))
+
+    pm3 = pw.mark()
+    stub.set_scene(luma=5, gain=30000, ev=100000)
+    time.sleep(8 * POLL_MS / 1000.0)
+    result(pwm_attr(pw.since(pm3), PWM_IRLED, "duty_cycle") == [],
+           "ladder: the top level ends the climb", str(pw.since(pm3)))
+    s = ric_status()
+    result(s is not None and s.get("ir_level") == 100,
+           "ladder: status reports the level in use", str(s))
+    g = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "get-thresholds"})
+    result(g is not None and g.get("ir_levels") == [10, 40, 100]
+           and g.get("ir_step_gain") == 16000,
+           "ladder: get-thresholds lists the levels and the step gain", str(g))
+
+    pm4, mm4 = pw.mark(), stub.mark()
+    stub.set_scene(luma=60, gain=4000, ev=100000)  # dawn
+    ok = wait_for(lambda: "day" in stub.modes_since(mm4), 4)
+    result(ok and wait_duty(pw, pm4, PWM_IRLED, "0"),
+           "ladder: day puts the bank out", str(pw.since(pm4)))
+    s = ric_status()
+    result(s is not None and "ir_level" not in s,
+           "ladder: no level is reported in day", str(s))
+    time.sleep(5 * POLL_MS / 1000.0)
+    pm5, mm5 = pw.mark(), stub.mark()
+    stub.set_scene(luma=5, gain=12000, ev=100000)
+    ok = wait_for(lambda: "night" in stub.modes_since(mm5), 4)
+    result(ok and wait_duty(pw, pm5, PWM_IRLED, "5000"),
+           "ladder: the next night starts on the first level again",
+           str(pw.since(pm5)))
+    ric.stop()
+
+
+def scenario_ladder_forced_night(stub, watch):
+    """`ric mode night` runs the ladder too, so a forced night does not
+    sit on the lowest level, and ir_step_gain is live: held high the
+    forced night stays on the first level, set back it climbs one level
+    per hysteresis_sec polls. A manual `ir850 on` has no night to read a
+    rung from and lights at the bank's own pwm_irled_level."""
+    pw = watch.pwm
+    pwm_reset(PWM_IRLED)
+    stub.set_scene(luma=120, gain=20000, ev=4000)
+    ric = Ric("ladderforce", LADDER_CONF + "pwm_irled_level = 80\n")
+    if not ric.wait_running():
+        result(False, "ladder-forced: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+
+    pm = pw.mark()
+    r = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "ir850", "value": "on"})
+    ok = r is not None and r.get("status") == "ok"
+    result(ok and wait_duty(pw, pm, PWM_IRLED, "40000"),
+           "ladder-forced: a manual ir850 on lights at pwm_irled_level",
+           "resp=%s events=%s" % (r, pw.since(pm)))
+    ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "ir850", "value": "off"})
+
+    r = ctrl_cmd(RUN_DIR + "/ric.sock",
+                 {"cmd": "set-threshold", "key": "ir_step_gain", "value": 90000})
+    pm = pw.mark()
+    r2 = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "mode", "value": "night"})
+    ok = (r is not None and r.get("status") == "ok"
+          and r2 is not None and r2.get("state") == "night")
+    ok = ok and wait_duty(pw, pm, PWM_IRLED, "5000")
+    time.sleep(6 * POLL_MS / 1000.0)
+    result(ok and pwm_attr(pw.since(pm), PWM_IRLED, "duty_cycle") == ["5000"],
+           "ladder-forced: forced night holds the first level under ir_step_gain",
+           "resp=%s %s events=%s" % (r, r2, pw.since(pm)))
+
+    r = ctrl_cmd(RUN_DIR + "/ric.sock",
+                 {"cmd": "set-threshold", "key": "ir_step_gain", "value": 16000})
+    ok = r is not None and r.get("status") == "ok"
+    ok = ok and wait_duty(pw, pm, PWM_IRLED, "50000", 4)
+    result(ok and pwm_attr(pw.since(pm), PWM_IRLED, "duty_cycle")
+           == ["5000", "20000", "50000"],
+           "ladder-forced: forced night climbs level by level on the live "
+           "ir_step_gain", str(pw.since(pm)))
+    s = ric_status()
+    result(s is not None and s.get("mode") == "night" and s.get("ir_level") == 100,
+           "ladder-forced: status reports the level in use", str(s))
+
+    pm = pw.mark()
+    r = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "mode", "value": "day"})
+    ok = r is not None and r.get("state") == "day"
+    result(ok and wait_duty(pw, pm, PWM_IRLED, "0"),
+           "ladder-forced: forced day puts the bank out",
+           "resp=%s events=%s" % (r, pw.since(pm)))
+    ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "mode", "value": "auto"})
+    ric.stop()
+
+
+def scenario_ladder_probe(stub, watch):
+    """An ambient probe on a ladder night: the bank goes out, the dark
+    reading it then takes (far over ir_step_gain) is the probe's and not
+    a reason to climb, and the bank comes back on the rung it was on."""
+    pw = watch.pwm
+    pwm_reset(PWM_IRLED)
+    stub.set_scene(luma=70, gain=4500, ev=1200000)
+    ric = Ric("ladderprobe", LADDER_CONF)
+    if not ric.wait_running():
+        result(False, "ladder-probe: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+
+    pm, mm = pw.mark(), stub.mark()
+    stub.set_scene(luma=6, gain=20000, ev=50000000)
+    ok = wait_for(lambda: "night" in stub.modes_since(mm), 4)
+    if not (ok and wait_duty(pw, pm, PWM_IRLED, "20000", 6)):
+        result(False, "ladder-probe: night on the second level", str(pw.since(pm)))
+        ric.stop()
+        return
+    stub.set_scene(luma=72, gain=1300, ev=370000)  # lit by 40%
+    if not wait_for(lambda: "night baseline: gain=1300" in ric.read_log(), 5):
+        result(False, "ladder-probe: baseline", ric.read_log()[-300:])
+        ric.stop()
+        return
+
+    pm2 = pw.mark()
+    stub.set_scene(luma=73, gain=1024, ev=290000)  # dip -> probe
+    ok = wait_duty(pw, pm2, PWM_IRLED, "0")
+    stub.set_scene(luma=4, gain=60000, ev=50000000)  # dark without IR
+    restored = wait_duty(pw, pm2, PWM_IRLED, "20000", 5)
+    stub.set_scene(luma=72, gain=1300, ev=370000)
+    result(ok and restored
+           and pwm_attr(pw.since(pm2), PWM_IRLED, "duty_cycle") == ["0", "20000"],
+           "ladder-probe: the probe does not climb and restores the rung in use",
+           str(pw.since(pm2)))
+    ric.stop()
+
+
+def scenario_ladder_gpio_untouched(stub, watch):
+    """A GPIO bank has no level to set: with ir_levels in the config it
+    is switched as always, silently. No step, no PWM write, the reading
+    over ir_step_gain is the baseline, and status reports no level."""
+    pw = watch.pwm
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("laddergpio", LUMA_CONF + "ir_levels = 10,40,100\nir_step_gain = 16000\n")
+    if not ric.wait_running():
+        result(False, "ladder-gpio: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    time.sleep(0.5)
+
+    gm, pm, mm = watch.mark(), pw.mark(), stub.mark()
+    stub.set_scene(luma=5, gain=20000, ev=100000)
+    ok = wait_for(lambda: "night" in stub.modes_since(mm), 4)
+    ok = ok and wait_for(lambda: "night baseline: gain=20000" in ric.read_log(), 5)
+    time.sleep(6 * POLL_MS / 1000.0)
+    led = [c for _, p, _, c in watch.since(gm) if p == IRLED]
+    result(ok and led == ["1"] and pw.since(pm) == [],
+           "ladder-gpio: the pin is switched once, nothing is stepped",
+           "led=%s pwm=%s" % (led, pw.since(pm)))
+    log = ric.read_log()
+    result("stepping up" not in log and "WARN" not in log,
+           "ladder-gpio: ir_levels on a GPIO bank is silent", log[-400:])
+    s = ric_status()
+    result(s is not None and s.get("state") == "night" and "ir_level" not in s,
+           "ladder-gpio: status reports no level", str(s))
+
+    # forced night on a GPIO bank is the hardware assertion it was
+    gm = watch.mark()
+    r = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "mode", "value": "night"})
+    time.sleep(6 * POLL_MS / 1000.0)
+    led = [c for _, p, _, c in watch.since(gm) if p == IRLED]
+    result(r is not None and r.get("state") == "night" and led == ["1"]
+           and pw.since(pm) == [],
+           "ladder-gpio: forced night relights the pin and steps nothing",
+           "resp=%s led=%s" % (r, led))
+    ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "mode", "value": "auto"})
+    ric.stop()
+
+
+def scenario_ladder_levels_parse(stub, watch):
+    """ir_levels takes ascending percents: an entry out of order or out
+    of 1-100 is dropped by name, the rest stand."""
+    pwm_reset(PWM_IRLED)
+    stub.set_scene(luma=120, gain=500, ev=4000)
+    ric = Ric("ladderparse", PWM_CONF + "ir_levels = 10,5,40,200,100\n")
+    if not ric.wait_running():
+        result(False, "ladder-parse: ric start", "no 'ric running'")
+        ric.stop()
+        return
+    log = ric.read_log()
+    result("ir_levels: 5 dropped" in log and "ir_levels: 200 dropped" in log,
+           "ladder-parse: bad entries are dropped by name", log[:500])
+    g = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "get-thresholds"})
+    result(g is not None and g.get("ir_levels") == [10, 40, 100],
+           "ladder-parse: the valid levels stand", str(g))
+    ric.stop()
+
+    ric = Ric("ladderparsesemi", PWM_CONF + "ir_levels = 10,20;40,100\n")
+    if not ric.wait_running():
+        result(False, "ladder-parse: semicolon ric start", "no 'ric running'")
+        ric.stop()
+        return
+    log = ric.read_log()
+    result('ir_levels: ";40,100" ignored' in log,
+           "ladder-parse: an entry that stops the list is named", log[:500])
+    g = ctrl_cmd(RUN_DIR + "/ric.sock", {"cmd": "get-thresholds"})
+    result(g is not None and g.get("ir_levels") == [10, 20],
+           "ladder-parse: the entries before it stand", str(g))
+    ric.stop()
+
+
 def main():
     setup_sandbox()
     stub = StubRvd()
     watch = GpioWatch()
+    # The PWM scenarios reach their watcher through the GPIO one, so
+    # every scenario keeps the same (stub, watch) signature.
+    watch.pwm = PwmWatch()
 
     # Legs for behavior that is specified but not yet landed go here and
     # are reported as KNOWN-FAIL instead of failing the suite; strict mode
@@ -2484,17 +4406,30 @@ def main():
     scenarios = [
         scenario_startup_park,
         scenario_dusk_dawn,
+        scenario_ircut_dev,
         scenario_hysteresis,
         scenario_cooldown,
         scenario_covered_lens_baseline,
         scenario_baseline_refresh,
+        scenario_baseline_zero_repair,
+        scenario_baseline_zero_day,
+        scenario_baseline_zero_probe,
         scenario_probe_dawn,
         scenario_probe_dark_restore,
         scenario_noir_luma_dawn,
         scenario_probe_slow_ae,
         scenario_probe_restore_slow_ae,
         scenario_probe_recheck,
+        scenario_probe_blind,
+        scenario_probe_raise_keeps_ev,
         scenario_recheck_rearm,
+        scenario_probe_ends_with_day,
+        scenario_probe_two_tables,
+        scenario_probe_no_ev_dawn,
+        scenario_probe_floor_transient,
+        scenario_probe_reject_expires,
+        scenario_probe_reject_live,
+        scenario_probe_dawn_latency,
         scenario_ctrl,
         scenario_ctrl_extras,
         scenario_manual_gpio,
@@ -2505,18 +4440,23 @@ def main():
         scenario_startup_forced,
         scenario_pulse_width,
         scenario_gain_trigger,
+        scenario_gain_ceiling,
+        scenario_gain_ceiling_night,
         scenario_photo,
         scenario_photo_night_boot,
         scenario_photo_day_ratio,
         scenario_photo_interference,
         scenario_photo_no_ev,
         scenario_zero_exposure,
+        scenario_readback_late,
         scenario_valid_zero_luma,
         scenario_partial_fields,
         scenario_adc,
         scenario_adc_dead,
         scenario_rvd_lost,
         scenario_night_fps,
+        scenario_mode_refused,
+        scenario_mode_slow,
         scenario_default_topologies,
         scenario_gpio_failure,
         scenario_disabled,
@@ -2527,6 +4467,22 @@ def main():
         scenario_photo_threshold_order,
         scenario_live_bank_policy,
         scenario_live_trigger_switch,
+        scenario_luma_day_gain_gate,
+        scenario_day_verify_gain,
+        scenario_day_trial,
+        scenario_poll_cadence,
+        scenario_pwm_dusk_dawn,
+        scenario_pwm_level,
+        scenario_pwm_manual,
+        scenario_pwm_probe,
+        scenario_pwm_discovery,
+        scenario_pwm_config_wins,
+        scenario_pwm_failure,
+        scenario_ladder_night,
+        scenario_ladder_forced_night,
+        scenario_ladder_probe,
+        scenario_ladder_gpio_untouched,
+        scenario_ladder_levels_parse,
     ]
     only = os.environ.get("RIC_SCENARIO", "")
     if only:

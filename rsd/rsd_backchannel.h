@@ -89,14 +89,24 @@ typedef struct {
 	 * layout never depends on codec flags. */
 	void *opus; /* OpusDecoder*, RAPTOR_OPUS builds */
 	bool opus_dead;
-	void *aac; /* HAACDecoder, RAPTOR_AAC builds */
+	void *aac;	      /* faad_decoder*, RAPTOR_AAC builds */
+	int16_t *aac_pcm;     /* sized from the decoder's max_output_bytes */
+	uint32_t aac_pcm_cap; /* bytes */
 	bool aac_dead;
+	bool aac_off_format; /* decoder output is not ring rate mono */
 	/* RFC 3640 fragmented-AU reassembly: fragments carry the full AU
 	 * size in every piece and share one RTP timestamp. */
 	uint32_t aac_frag_ts;
 	size_t aac_frag_expect; /* 0 = no fragment pending */
 	size_t aac_frag_len;
 	uint8_t aac_frag[RSD_BC_AAC_MAX_AU];
+	/* Decoded PCM waiting to fill one speaker frame. rad hands every
+	 * ring slot to the audio output as one frame, and the output drops
+	 * a frame longer than its 20 ms period, so slots are cut to exactly
+	 * that length; a remainder waits here for the next packet. */
+	int16_t frame[RSD_BC_RING_RATE / 50];
+	int frame_len;
+	int64_t frame_us; /* when frame_len last grew */
 } rsd_bc_dec_t;
 
 /* An access unit inside one RTP payload (parse result). */

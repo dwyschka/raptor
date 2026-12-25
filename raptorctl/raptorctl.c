@@ -23,8 +23,8 @@
 
 #include "raptorctl.h"
 
-const char *daemons[] = {"rvd", "rsd", "rad", "rod", "rhd", "ric", "rmr",     "rmd",
-			 "rwd", "rwc", "rfs", "rpd", "rsp", "rsr", "rsd-555", NULL};
+const char *daemons[] = {"rvd", "rsd", "rad", "rod", "rhd", "ric", "rmr",     "rmd", "rtd",
+			 "rcd", "rwd", "rwc", "rfs", "rpd", "rsp", "rsr", "rsd-555", NULL};
 
 int main(int argc, char **argv)
 {
@@ -81,7 +81,7 @@ int main(int argc, char **argv)
 			dur = 300;
 
 		printf("triggering motion clip for %d seconds...\n", dur);
-		int ret = send_cmd_verb("rmr", "start");
+		int ret = send_cmd_verb_checked("rmr", "start");
 		if (ret != 0)
 			return ret;
 		sleep(dur);

@@ -22,10 +22,15 @@
 
 #include <stdio.h>
 #include <stdatomic.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "rvd.h"
+#include "rvd_ivs_poll.h"
+#include "rvd_ivs_rate.h"
 
 #ifdef IVS_DETECT
 /* FrameSource direct access — for JZDL standalone inference.
@@ -71,6 +76,8 @@ int rvd_ivs_init(rvd_state_t *st)
 	st->ivs_chn = IVS_CHN;
 	st->ivs_fs_chn = st->streams[1].fs_chn;
 	pthread_mutex_init(&st->ivs_det_lock, NULL);
+	if (rvd_ivs_raw_init(&st->ivs_raw) != 0)
+		RSS_WARN("IVS: save raw on the JZDL channel unavailable");
 
 	int ret = RSS_HAL_CALL(st->ops, ivs_create_group, st->hal_ctx, IVS_GRP);
 	if (ret != 0) {
@@ -99,6 +106,10 @@ int rvd_ivs_start(rvd_state_t *st)
 
 	int w = st->streams[1].enc_cfg.width;
 	int h = st->streams[1].enc_cfg.height;
+	pthread_mutex_lock(&st->ivs_det_lock);
+	st->ivs_w = w;
+	st->ivs_h = h;
+	pthread_mutex_unlock(&st->ivs_det_lock);
 
 	void *algo_handle = NULL;
 	st->ivs_persondet = false;
@@ -117,6 +128,7 @@ int rvd_ivs_start(rvd_state_t *st)
 		jp.conf_threshold =
 			rss_config_get_int(cfg, "motion", "conf_threshold", 40) / 100.0f;
 		jp.nms_threshold = rss_config_get_int(cfg, "motion", "nms_threshold", 50) / 100.0f;
+		st->jzdl_interval_ms = rss_config_get_int(cfg, "motion", "detect_interval_ms", 0);
 
 		st->jzdl_handle = hal_jzdl_create(&jp);
 		if (st->jzdl_handle) {
@@ -348,6 +360,8 @@ void rvd_ivs_deinit(rvd_state_t *st)
 	if (!atomic_load(&st->ivs_active))
 		return;
 
+	/* a save raw still waiting for the JZDL thread must leave first */
+	rvd_ivs_raw_close(&st->ivs_raw);
 	RSS_HAL_CALL(st->ops, ivs_destroy_group, st->hal_ctx, st->ivs_grp);
 	pthread_mutex_destroy(&st->ivs_det_lock);
 
@@ -522,6 +536,15 @@ static void ivs_process_persondet_result(rvd_state_t *st, void *result)
 }
 
 #ifdef IVS_DETECT
+/* A pending save raw on this channel: copy the frame for it (rvd_ivs_grab_raw) */
+static void rvd_ivs_raw_serve_frame(rvd_state_t *st, const IMPFrameInfo *frame)
+{
+	if (!rvd_ivs_raw_wanted(&st->ivs_raw))
+		return;
+	rvd_ivs_raw_serve(&st->ivs_raw, (const void *)(uintptr_t)frame->virAddr, frame->size,
+			  frame->width, frame->height);
+}
+
 /*
  * JZDL standalone inference thread — reads NV12 frames directly from
  * the IVS FrameSource channel and runs JZDL model inference.
@@ -532,12 +555,27 @@ static void *rvd_jzdl_thread(void *arg)
 	rvd_state_t *st = arg;
 	int fs = st->ivs_fs_chn;
 
-	RSS_INFO("JZDL inference thread started (fs_chn=%d)", fs);
+	rvd_ivs_rate_t rate;
+	rvd_ivs_rate_init(&rate, st->jzdl_interval_ms);
+
+	RSS_INFO("JZDL inference thread started (fs_chn=%d, interval %d ms)", fs,
+		 st->jzdl_interval_ms);
 
 	/* Enable frame depth so GetFrame works alongside encoder binding.
 	 * Must be > 0 for GetFrame to return frames. */
 	if (IMP_FrameSource_SetFrameDepth(fs, 1) != 0)
 		RSS_WARN("JZDL: SetFrameDepth failed, inference may not work");
+
+	/* The frame to infer on is copied and released at once: a frame held for
+	 * the length of an inference stalls the encoders when inference runs back
+	 * to back (T41 with an NNA backend: the main stream fell to 15 fps) */
+	size_t fsz = (size_t)st->streams[1].enc_cfg.width * st->streams[1].enc_cfg.height * 3 / 2;
+	uint8_t *copy = calloc(1, fsz);
+	if (!copy) {
+		RSS_ERROR("JZDL: no memory for a %zu-byte frame", fsz);
+		IMP_FrameSource_SetFrameDepth(fs, 0);
+		return NULL;
+	}
 
 	while (rss_running(st->running) && atomic_load(&st->ivs_active)) {
 		IMPFrameInfo *frame = NULL;
@@ -546,10 +584,18 @@ static void *rvd_jzdl_thread(void *arg)
 			usleep(100000);
 			continue;
 		}
+		rvd_ivs_raw_serve_frame(st, frame);
+
+		if (!rvd_ivs_rate_due(&rate, rss_timestamp_us())) {
+			IMP_FrameSource_ReleaseFrame(fs, frame);
+			continue;
+		}
+
+		memcpy(copy, (const void *)frame->virAddr, frame->size < fsz ? frame->size : fsz);
+		IMP_FrameSource_ReleaseFrame(fs, frame);
 
 		rss_ivs_detect_result_t result = {0};
-		ret = hal_jzdl_detect(st->jzdl_handle, (const uint8_t *)frame->virAddr, &result);
-		IMP_FrameSource_ReleaseFrame(fs, frame);
+		ret = hal_jzdl_detect(st->jzdl_handle, copy, &result);
 
 		if (ret != 0)
 			continue;
@@ -582,6 +628,7 @@ static void *rvd_jzdl_thread(void *arg)
 		}
 	}
 
+	free(copy);
 	IMP_FrameSource_SetFrameDepth(fs, 0);
 	RSS_INFO("JZDL inference thread exiting");
 	return NULL;
@@ -592,11 +639,22 @@ void *rvd_ivs_thread(void *arg)
 {
 	rvd_state_t *st = arg;
 
+	switch (rvd_ivs_thread_mode(st->ivs_jzdl, st->ivs_algo_handle)) {
+	case RVD_IVS_THREAD_JZDL:
 #ifdef IVS_DETECT
-	/* JZDL standalone mode — different thread function */
-	if (st->ivs_jzdl)
+		/* JZDL standalone mode — different thread function */
 		return rvd_jzdl_thread(arg);
+#else
+		return NULL;
 #endif
+	case RVD_IVS_THREAD_NONE:
+		/* rvd_ivs_start() failed: no channel to poll, so a poll loop
+		 * would only spin on ivs_poll_result errors */
+		RSS_WARN("IVS: no detection algorithm running, IVS thread not started");
+		return NULL;
+	case RVD_IVS_THREAD_POLL:
+		break;
+	}
 
 	RSS_INFO("IVS poll thread started (algo=%s)", st->ivs_persondet ? "persondet" : "move");
 
@@ -620,4 +678,26 @@ void *rvd_ivs_thread(void *arg)
 
 	RSS_INFO("IVS poll thread exiting");
 	return NULL;
+}
+
+/* The JZDL thread holds a frame depth on fs_chn and calls GetFrame on it in a
+ * loop. A second user that sets the depth (save raw) races it inside the SDK
+ * and its depth reset tears the queue down under the thread (SIGSEGV in
+ * libimp list_del_FSDepth). Such a user asks the thread for a frame instead. */
+bool rvd_ivs_owns_fs(rvd_state_t *st, int fs_chn)
+{
+#ifdef IVS_DETECT
+	return st->ivs_jzdl && atomic_load(&st->ivs_active) && fs_chn == st->ivs_fs_chn;
+#else
+	(void)st;
+	(void)fs_chn;
+	return false;
+#endif
+}
+
+/* One NV12 frame of the JZDL channel, copied by the JZDL thread. 0 or -1 (timeout). */
+int rvd_ivs_grab_raw(rvd_state_t *st, uint8_t *buf, size_t cap, uint32_t *size, uint32_t *w,
+		     uint32_t *h, int timeout_ms)
+{
+	return rvd_ivs_raw_grab(&st->ivs_raw, buf, cap, size, w, h, timeout_ms);
 }

@@ -56,6 +56,13 @@ static void load_config(ric_state_t *st)
 
 	c->gpio_ircut = rss_config_get_int(cfg, "ircut", "gpio_ircut", -1);
 	c->gpio_ircut2 = rss_config_get_int(cfg, "ircut", "gpio_ircut2", -1);
+	/* a motor driver's IR-cut node; thingino.json's "ircut": 999 finds it otherwise */
+	const char *dev = rss_config_get_str(cfg, "ircut", "ircut_dev", "");
+	if (strlen(dev) >= sizeof(c->ircut_dev))
+		RSS_WARN("ircut_dev \"%s\" is longer than %zu characters -- ignored", dev,
+			 sizeof(c->ircut_dev) - 1);
+	else
+		snprintf(c->ircut_dev, sizeof(c->ircut_dev), "%s", dev);
 	c->gpio_irled = rss_config_get_int(cfg, "ircut", "gpio_irled", -1);
 	c->gpio_irled2 = rss_config_get_int(cfg, "ircut", "gpio_irled2", -1);
 	/* These pair with manually configured pins; a pin discovered from
@@ -63,6 +70,53 @@ static void load_config(ric_state_t *st)
 	c->ircut_active_low = rss_config_get_bool(cfg, "ircut", "gpio_ircut_active_low", false);
 	c->irled_active_low = rss_config_get_bool(cfg, "ircut", "gpio_irled_active_low", false);
 	c->irled2_active_low = rss_config_get_bool(cfg, "ircut", "gpio_irled2_active_low", false);
+
+	/* A bank on a PWM output: the channel instead of a pin. The levels
+	 * are probed before their getters store the default, as pulse_ms is
+	 * below: an explicit level is policy and wins over a pwm_level in
+	 * thingino.json. */
+	c->pwm_irled = rss_config_get_int(cfg, "ircut", "pwm_irled", -1);
+	c->pwm_irled2 = rss_config_get_int(cfg, "ircut", "pwm_irled2", -1);
+	const char *level = rss_config_get_str(cfg, "ircut", "pwm_irled_level", NULL);
+	c->pwm_irled_level_explicit = level != NULL;
+	level = rss_config_get_str(cfg, "ircut", "pwm_irled2_level", NULL);
+	c->pwm_irled2_level_explicit = level != NULL;
+	int pct = rss_config_get_int(cfg, "ircut", "pwm_irled_level", 100);
+	c->pwm_irled_level = cfg_clamp("pwm_irled_level", pct, 1, 100);
+	pct = rss_config_get_int(cfg, "ircut", "pwm_irled2_level", 100);
+	c->pwm_irled2_level = cfg_clamp("pwm_irled2_level", pct, 1, 100);
+	/* 50000ns = 20kHz: a night exposure spans hundreds of periods, so
+	 * every sensor row integrates the same light and the picture does
+	 * not band, and the switching sits above hearing. Under 100ns the
+	 * whole-percent levels stop being distinct duties; a second is
+	 * already a blinker. */
+	int period = rss_config_get_int(cfg, "ircut", "pwm_period_ns", 50000);
+	c->pwm_period_ns = cfg_clamp("pwm_period_ns", period, 100, 1000000000);
+
+	/* IR level ladder: "10,20,40,70,100", ascending percents. */
+	const char *levels = rss_config_get_str(cfg, "ircut", "ir_levels", "");
+	c->ir_level_count = 0;
+	const char *p = levels ? levels : "";
+	while (*p && c->ir_level_count < RIC_IR_LEVELS_MAX) {
+		char *end;
+		long v = strtol(p, &end, 10);
+		if (end == p)
+			break;
+		if (v >= 1 && v <= 100 &&
+		    (c->ir_level_count == 0 || v > c->ir_levels[c->ir_level_count - 1]))
+			c->ir_levels[c->ir_level_count++] = (int)v;
+		else
+			RSS_WARN("ir_levels: %ld dropped (need 1-100, ascending)", v);
+		for (p = end; *p == ',' || *p == ' '; p++)
+			;
+	}
+	if (*p)
+		RSS_WARN("ir_levels: \"%s\" ignored (comma-separated percents, max %d)", p,
+			 RIC_IR_LEVELS_MAX);
+	c->ir_step_gain =
+		cfg_clamp("ir_step_gain", rss_config_get_int(cfg, "ircut", "ir_step_gain", 16000),
+			  0, INT_MAX);
+
 	c->ir850_enabled = rss_config_get_bool(cfg, "ircut", "ir850", true);
 	/* Probed before the get, because the getters store their default into
 	 * the config on a miss (for config-get-section) and the key would
@@ -97,6 +151,12 @@ static void load_config(ric_state_t *st)
 	c->probe_recheck_sec =
 		cfg_clamp("probe_recheck_sec",
 			  rss_config_get_int(cfg, "ircut", "probe_recheck_sec", 0), 0, 86400);
+	c->probe_blind_sec =
+		cfg_clamp("probe_blind_sec",
+			  rss_config_get_int(cfg, "ircut", "probe_blind_sec", 300), 0, 86400);
+	c->probe_reject_sec =
+		cfg_clamp("probe_reject_sec",
+			  rss_config_get_int(cfg, "ircut", "probe_reject_sec", 7200), 0, 86400);
 
 	/* ADC thresholds (trigger=adc) */
 	c->adc_channel = rss_config_get_int(cfg, "ircut", "adc_channel", 0);
@@ -160,9 +220,37 @@ static void load_config(ric_state_t *st)
 			 c->photo.ev_day, c->photo.ev_night, c->photo.ev_deep);
 }
 
-/* Pins may also be auto-discovered from the thingino device file
- * when raptor.conf leaves them at -1 (see ric_json.c). */
+/* Pins and PWM channels may also be auto-discovered from the thingino
+ * device file when raptor.conf leaves them at -1 (see ric_json.c). */
 #define THINGINO_JSON "/etc/thingino.json"
+
+/*
+ * A bank is driven one way. Run after discovery, when both sources
+ * have spoken: discovery gives a bank a pin or a channel and never
+ * both, so a bank holding both got them from raptor.conf, and there
+ * the channel wins. Polarity is a pin's property here -- an inverted
+ * PWM output is the pwmchip's own polarity attribute, which ric does
+ * not touch -- so a flag that would be silently meaningless is named
+ * and dropped.
+ */
+static void settle_pwm_bank(const char *bank, const char *pin_key, int *pin, int pwm,
+			    bool *active_low)
+{
+	if (pwm < 0)
+		return;
+	if (*pin >= 0) {
+		RSS_WARN("%s has both %s = %d and a PWM channel (%d) -- driving the PWM "
+			 "channel, the pin is left alone",
+			 bank, pin_key, *pin, pwm);
+		*pin = -1;
+	}
+	if (*active_low) {
+		RSS_WARN("%s is on PWM channel %d: active_low describes a pin and is not "
+			 "applied to a PWM bank",
+			 bank, pwm);
+		*active_low = false;
+	}
+}
 
 /* ── Control socket ── */
 
@@ -238,10 +326,16 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		if (rss_json_get_str(cmd_json, "value", val, sizeof(val)) != 0 ||
 		    (strcmp(val, "on") != 0 && strcmp(val, "off") != 0))
 			return rss_ctrl_resp_error(resp_buf, resp_buf_size, "need value on|off");
-		if (ric_irled_drive(st, bank940, strcmp(val, "on") == 0) < 0)
+		int rc = ric_irled_manual(st, bank940, strcmp(val, "on") == 0);
+		if (rc == -2)
 			return rss_ctrl_resp_error(resp_buf, resp_buf_size,
-						   bank940 ? "no ir940 pin configured"
-							   : "no ir850 pin configured");
+						   bank940 ? "ir940 PWM write failed"
+							   : "ir850 PWM write failed");
+		if (rc < 0)
+			return rss_ctrl_resp_error(
+				resp_buf, resp_buf_size,
+				bank940 ? "no ir940 pin or PWM channel configured"
+					: "no ir850 pin or PWM channel configured");
 		RSS_INFO("manual %s -> %s", cmd, val);
 		cJSON *r = cJSON_CreateObject();
 		cJSON_AddStringToObject(r, "status", "ok");
@@ -343,6 +437,9 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 				return rss_ctrl_resp_error(resp_buf, resp_buf_size,
 							   "range 0-86400");
 			c->probe_recheck_sec = val;
+			/* 0 also drops a blind-baseline fallback until the next
+			 * baseline re-derives it */
+			st->recheck_sec = val;
 			/* Take effect now: a countdown armed with the old
 			 * interval would ignore a shorter one until the next
 			 * night entry. */
@@ -353,6 +450,29 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 					st->probe_recheck_polls = polls;
 			}
 			cfg_key = "probe_recheck_sec";
+		} else if (strcmp(key, "probe_blind_sec") == 0) {
+			if (val < 0 || val > 86400)
+				return rss_ctrl_resp_error(resp_buf, resp_buf_size,
+							   "range 0-86400");
+			/* read every poll: the next one re-derives the interval */
+			c->probe_blind_sec = val;
+			cfg_key = "probe_blind_sec";
+		} else if (strcmp(key, "probe_reject_sec") == 0) {
+			if (val < 0 || val > 86400)
+				return rss_ctrl_resp_error(resp_buf, resp_buf_size,
+							   "range 0-86400");
+			c->probe_reject_sec = val;
+			/* A kept reading binds no longer than the new value from
+			 * now, and 0 keeps none: it expires on the next poll. */
+			if (st->probe_reject) {
+				int polls = val * 1000 /
+					    (c->poll_interval_ms > 0 ? c->poll_interval_ms : 1000);
+				if (polls < 1)
+					polls = 1;
+				if (st->probe_reject_polls > polls)
+					st->probe_reject_polls = polls;
+			}
+			cfg_key = "probe_reject_sec";
 		} else if (strcmp(key, "photo_ev_night") == 0) {
 			if (val < 0)
 				return rss_ctrl_resp_error(resp_buf, resp_buf_size, "must be >= 0");
@@ -443,6 +563,11 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 				return rss_ctrl_resp_error(resp_buf, resp_buf_size, "range 1-1000");
 			c->pulse_ms = val;
 			cfg_key = "pulse_ms";
+		} else if (strcmp(key, "ir_step_gain") == 0) {
+			if (val < 0)
+				return rss_ctrl_resp_error(resp_buf, resp_buf_size, "must be >= 0");
+			c->ir_step_gain = val;
+			cfg_key = "ir_step_gain";
 		} else {
 			return rss_ctrl_resp_error(resp_buf, resp_buf_size, "unknown key");
 		}
@@ -529,11 +654,19 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		cJSON_AddNumberToObject(r, "probe_gain_pct", c->probe_gain_pct);
 		cJSON_AddNumberToObject(r, "probe_holdoff_sec", c->probe_holdoff_sec);
 		cJSON_AddNumberToObject(r, "probe_recheck_sec", c->probe_recheck_sec);
+		cJSON_AddNumberToObject(r, "probe_blind_sec", c->probe_blind_sec);
+		cJSON_AddNumberToObject(r, "probe_reject_sec", c->probe_reject_sec);
 		cJSON_AddBoolToObject(r, "ir850", c->ir850_enabled);
 		cJSON_AddBoolToObject(r, "ir940", c->ir940_enabled);
 		cJSON_AddNumberToObject(r, "adc_night", c->adc_night);
 		cJSON_AddNumberToObject(r, "adc_day", c->adc_day);
 		cJSON_AddNumberToObject(r, "pulse_ms", c->pulse_ms);
+		if (c->ir_level_count > 0) {
+			cJSON *lv = cJSON_AddArrayToObject(r, "ir_levels");
+			for (int i = 0; lv && i < c->ir_level_count; i++)
+				cJSON_AddItemToArray(lv, cJSON_CreateNumber(c->ir_levels[i]));
+			cJSON_AddNumberToObject(r, "ir_step_gain", c->ir_step_gain);
+		}
 		return rss_ctrl_resp_json(resp_buf, resp_buf_size, r);
 	}
 
@@ -576,6 +709,13 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 									       : "night");
 		cJSON_AddStringToObject(r, "state",
 					st->current_mode == RIC_MODE_DAY ? "day" : "night");
+		/* The ladder's rung, where a ladder runs: what ric lights
+		 * the bank at, not what a manual ir850 command left. */
+		if (ric_ir_ladder_on(&st->settings) && st->current_mode == RIC_MODE_NIGHT)
+			cJSON_AddNumberToObject(r, "ir_level",
+						st->settings.ir_levels[st->ir_level_idx]);
+		if (st->gain_ceiling)
+			cJSON_AddNumberToObject(r, "gain_ceiling", st->gain_ceiling);
 		cJSON *sub = exp_resp[0] ? cJSON_Parse(exp_resp) : NULL;
 		if (sub)
 			cJSON_AddItemToObject(r, "exposure", sub);
@@ -608,6 +748,10 @@ int main(int argc, char **argv)
 	st.current_mode = RIC_MODE_DAY;
 	load_config(&st);
 	ric_json_gpio_load(&st.settings, THINGINO_JSON);
+	settle_pwm_bank("ir850", "gpio_irled", &st.settings.gpio_irled, st.settings.pwm_irled,
+			&st.settings.irled_active_low);
+	settle_pwm_bank("ir940", "gpio_irled2", &st.settings.gpio_irled2, st.settings.pwm_irled2,
+			&st.settings.irled2_active_low);
 
 	/* The only IR bank a board has must light by default. ir940 defaults
 	 * to off as the opt-in second bank, which left a 940nm-only board
@@ -615,7 +759,7 @@ int main(int argc, char **argv)
 	 * found in the field on a wuuk y0510. Decided here, after discovery,
 	 * because that is when the bank topology is finally known; only the
 	 * shipped default is overridden, an explicit ir940 key keeps its say. */
-	if (st.settings.gpio_irled < 0 && st.settings.gpio_irled2 >= 0 &&
+	if (!ric_irled_present(&st.settings, false) && ric_irled_present(&st.settings, true) &&
 	    !st.settings.ir940_enabled && !st.settings.ir940_explicit) {
 		st.settings.ir940_enabled = true;
 		RSS_INFO("940nm is the only IR bank; enabling it "
@@ -683,13 +827,27 @@ int main(int argc, char **argv)
 	}
 
 	static const char *trigger_names[] = {"luma", "gain", "adc", "photo"};
-	RSS_INFO("ric running (mode=%s, trigger=%s, gpio_ircut=%d, gpio_ircut2=%d, gpio_irled=%d, "
-		 "gpio_irled2=%d)",
+	/* PWM banks join the line only on a board that has one. */
+	char pwm_banks[64] = "";
+	if (st.settings.pwm_irled >= 0 || st.settings.pwm_irled2 >= 0)
+		snprintf(pwm_banks, sizeof(pwm_banks), ", pwm_irled=%d, pwm_irled2=%d",
+			 st.settings.pwm_irled, st.settings.pwm_irled2);
+	RSS_INFO("ric running (mode=%s, trigger=%s, gpio_ircut=%d, gpio_ircut2=%d%s%s, "
+		 "gpio_irled=%d, gpio_irled2=%d%s)",
 		 st.settings.opmode == RIC_AUTO
 			 ? "auto"
 			 : (st.settings.opmode == RIC_FORCE_DAY ? "day" : "night"),
 		 trigger_names[st.settings.trigger], st.settings.gpio_ircut,
-		 st.settings.gpio_ircut2, st.settings.gpio_irled, st.settings.gpio_irled2);
+		 st.settings.gpio_ircut2, st.settings.ircut_dev[0] ? ", ircut_dev=" : "",
+		 st.settings.ircut_dev, st.settings.gpio_irled, st.settings.gpio_irled2, pwm_banks);
+	if (pwm_banks[0])
+		RSS_DEBUG("  pwm: period=%dns irled level=%d%% irled2 level=%d%%",
+			  st.settings.pwm_period_ns, st.settings.pwm_irled_level,
+			  st.settings.pwm_irled2_level);
+	if (ric_ir_ladder_on(&st.settings))
+		RSS_DEBUG("  ir ladder: %d levels from %d%%, step gain %d",
+			  st.settings.ir_level_count, st.settings.ir_levels[0],
+			  st.settings.ir_step_gain);
 	if (st.settings.trigger == RIC_TRIGGER_ADC) {
 		RSS_DEBUG("  adc: channel=%d night=%d day=%d", st.settings.adc_channel,
 			  st.settings.adc_night, st.settings.adc_day);
@@ -708,17 +866,29 @@ int main(int argc, char **argv)
 	RSS_DEBUG("  hysteresis=%ds poll=%dms", st.settings.hysteresis_sec,
 		  st.settings.poll_interval_ms);
 
-	/* Main loop: poll exposure + handle control socket */
+	/* Main loop: poll exposure on a fixed cadence + handle control socket.
+	 * A control request wakes the wait early. Polling on every wake made
+	 * each poll-counted delay (hysteresis, cooldown, lockouts) shrink
+	 * while a client was asking -- the web UI's live gain readout asks
+	 * every second or two. */
+	int64_t next_poll_us = 0;
 	while (*st.running) {
-		ric_poll_exposure(&st);
+		int64_t now_us = rss_timestamp_us();
+		if (now_us >= next_poll_us) {
+			ric_poll_exposure(&st);
+			next_poll_us = now_us + (int64_t)st.settings.poll_interval_ms * 1000;
+			now_us = rss_timestamp_us();
+		}
+		int wait_ms =
+			next_poll_us > now_us ? (int)((next_poll_us - now_us + 999) / 1000) : 0;
 
 		if (epoll_fd >= 0) {
 			struct epoll_event ev;
-			int n = epoll_wait(epoll_fd, &ev, 1, st.settings.poll_interval_ms);
+			int n = epoll_wait(epoll_fd, &ev, 1, wait_ms);
 			if (n > 0 && st.ctrl)
 				rss_ctrl_accept_and_handle(st.ctrl, ric_ctrl_handler, &st);
 		} else {
-			usleep(st.settings.poll_interval_ms * 1000);
+			usleep((useconds_t)wait_ms * 1000);
 		}
 	}
 

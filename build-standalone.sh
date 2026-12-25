@@ -6,7 +6,7 @@
 # First run takes a few minutes (downloads). Subsequent runs are fast.
 #
 # Usage: ./build-standalone.sh <platform> [options]
-#   platform: t10, t20, t21, t23, t30, t31, t32, t33, t40, t41, a1
+#   platform: t10, t20, t21, t23, t30, t31, t32, t33, t40, t41, a1, na51055
 #
 # Options:
 #   --no-tls       Disable TLS (no RTSPS/WebRTC)
@@ -29,7 +29,10 @@
 #   --libc=TYPE    uclibc (default), musl, or glibc
 #
 # Environment:
-#   CROSS_COMPILE  Override cross-compiler prefix (skip toolchain download)
+#   CROSS_COMPILE  Override cross-compiler prefix (skip toolchain download);
+#                  required for na51055 (e.g. a thingino build's host/bin/arm-linux-)
+#   HDAL_DIR       na51055 only: Novatek vendor files, with include/ (HDAL
+#                  headers) and lib/ (libhdal and friends)
 #   JOBS           Override parallel job count (default: nproc)
 
 set -e
@@ -111,9 +114,12 @@ RAPTOR_COMMON_VERSION=HEAD
 MBEDTLS_VERSION=v3.6.6
 JZ_CRYPTO_VERSION=HEAD
 OPUS_VERSION=1.6.1
-FAAC_VERSION=b92b7f81e53b1027107c900b11609abf32a1fb1a
+FAAC_VERSION=abe837f95ef10b4c51eb5b4c7723ab5530d3c4e0 # faac-3.0.1 (libfaac + libfaad3); 3.0 does not build on uClibc
 HELIX_VERSION=05f2fb0045cc294b4e0d1a1a9747b89c22c1fea4
 SCHRIFT_VERSION=24737d2922b23df4a5692014f5ba03da0c296112
+# c046389 (2026-10-10) turned on a debug box-tree dump that needs a
+# DEBUG-only field: libmov no longer compiles without -DDEBUG
+MEDIA_SERVER_VERSION=5b9d159a7e3a029852407009d388ccd298627dcf
 MUSL_SHIM_VERSION=HEAD
 UCLIBC_SHIM_VERSION=HEAD
 LIBSRT_VERSION=v1.5.6
@@ -146,7 +152,7 @@ JOBS="${JOBS:-$(nproc)}"
 
 usage() {
     echo "Usage: $0 <platform> [options]"
-    echo "  platform: t10, t20, t21, t23, t30, t31, t32, t33, t40, t41, a1"
+    echo "  platform: t10, t20, t21, t23, t30, t31, t32, t33, t40, t41, a1, na51055"
     echo ""
     echo "Options:"
     echo "  --no-tls       Disable TLS/WebRTC"
@@ -175,7 +181,7 @@ usage() {
 
 for arg in "$@"; do
     case "$arg" in
-        t10|t20|t21|t23|t30|t31|t32|t33|t40|t41|a1) PLATFORM="$arg" ;;
+        t10|t20|t21|t23|t30|t31|t32|t33|t40|t41|a1|na51055) PLATFORM="$arg" ;;
         --no-tls)    OPT_TLS= ;;
         --alt)       OPT_ALT=1 ;;
         --no-aac)    OPT_AAC= ;;
@@ -202,6 +208,32 @@ for arg in "$@"; do
     esac
 done
 
+# Novatek is ARM: its deps live apart from the MIPS ones so switching
+# platforms never mixes architectures in one sysroot.
+case "$PLATFORM" in
+    na51055)
+        VENDOR=novatek
+        DEPS_DIR="$SCRIPT_DIR/.deps-$PLATFORM"
+        SYSROOT_DIR="$DEPS_DIR/sysroot"
+        LOG_DIR="$DEPS_DIR/logs"
+        OPUS_HOST=arm-linux
+        MESON_CPU_FAMILY=arm
+        MESON_CPU=armv7
+        CMAKE_PROC=arm
+        if [ "$OPT_IVS" = 1 ]; then
+            echo "ERROR: --ivs is Ingenic-only"
+            exit 1
+        fi
+        ;;
+    *)
+        VENDOR=ingenic
+        OPUS_HOST=mipsel-linux
+        MESON_CPU_FAMILY=mips
+        MESON_CPU=mips32
+        CMAKE_PROC=mips
+        ;;
+esac
+
 if [ "$OPT_CLEAN_ALL" = 1 ]; then
     echo "Removing all deps and build artifacts..."
     make clean 2>/dev/null || true
@@ -219,7 +251,6 @@ if [ "$OPT_CLEAN" = 1 ]; then
     done
     rm -rf "$DEPS_DIR/compy/build-cross" "$DEPS_DIR/mbedtls/build-cross"
     rm -rf "$DEPS_DIR/faac/build-cross" "$DEPS_DIR/opus/config.status"
-    rm -f "$DEPS_DIR/ESP8266Audio/src/libhelix-aac/"*.o
     rm -f "$DEPS_DIR/ESP8266Audio/src/libhelix-mp3/"*.o
     rm -f "$DEPS_DIR/libschrift/schrift.o" "$DEPS_DIR/libschrift/libschrift.so" "$DEPS_DIR/libschrift/libschrift.a"
     rm -f "$DEPS_DIR/uclibc_shim.o" "$DEPS_DIR/musl_shim.o"
@@ -255,6 +286,7 @@ case "$PLATFORM" in
     t40)     SDK_VERSION=1.3.1;  GCC_VER=7.2.0 ;;
     t41)     SDK_VERSION=1.2.5;  GCC_VER=7.2.0 ;;
     a1)      SDK_VERSION=1.7.0;  GCC_VER=7.2.0 ;;
+    na51055) SDK_VERSION=HDAL ;;
 esac
 
 # ── Toolchain ──
@@ -269,6 +301,12 @@ setup_toolchain() {
         CROSS_COMPILE="${gcc_path%gcc}"
         echo "Using existing toolchain: ${CROSS_COMPILE}gcc"
         return
+    fi
+
+    if [ "$VENDOR" = novatek ]; then
+        echo "ERROR: na51055 has no toolchain download; set CROSS_COMPILE"
+        echo "  (e.g. a thingino NT98529 build's output/.../host/bin/arm-linux-)"
+        exit 1
     fi
 
     ARCH=$(uname -m)
@@ -365,7 +403,8 @@ clone_repo() {
         current=$(git -C "$dir" rev-parse HEAD 2>/dev/null || echo "")
         if [ "$current" != "$version" ]; then
             echo "Checking out $name @ ${version:0:10}..."
-            git -C "$dir" fetch --quiet origin
+            # by name: a clone made while the dep followed HEAD is shallow
+            git -C "$dir" fetch --quiet origin "$version" || git -C "$dir" fetch --quiet origin
             git -C "$dir" checkout --quiet --force "$version"
         fi
     fi
@@ -441,6 +480,17 @@ build_ingenic_lib() {
     fi
 }
 
+build_novatek_hdal() {
+    if [ -z "$HDAL_DIR" ] || [ ! -f "$HDAL_DIR/include/hdal.h" ] || [ ! -f "$HDAL_DIR/lib/libhdal.so" ]; then
+        echo "ERROR: na51055 needs HDAL_DIR with include/hdal.h and lib/libhdal.so"
+        exit 1
+    fi
+    echo "Installing Novatek HDAL from $HDAL_DIR"
+    cp -f "$HDAL_DIR"/lib/*.so "$SYSROOT_DIR/usr/lib/"
+    mkdir -p "$SYSROOT_DIR/usr/include/hdal"
+    cp -f "$HDAL_DIR"/include/*.h "$SYSROOT_DIR/usr/include/hdal/"
+}
+
 build_libc_shim() {
     # Build both .a (preferred — statically linked into HAL daemons via
     # --whole-archive + --export-dynamic) and .so (fallback for musl where
@@ -500,10 +550,14 @@ install_jz_crypto_alt() {
 build_mbedtls() {
     local src="$DEPS_DIR/mbedtls"
     local builddir="$src/build-cross"
-    if [ "$OPT_STATIC" = 1 ]; then
-        [ -f "$SYSROOT_DIR/usr/lib/libmbedtls.a" ] && return
-    else
-        [ -f "$SYSROOT_DIR/usr/lib/libmbedtls.so" ] && return
+    # Threading as in thingino's mbedTLS: rhd and rwd handshake on several threads
+    if grep -q '^#define MBEDTLS_THREADING_PTHREAD' \
+            "$SYSROOT_DIR/usr/include/mbedtls/mbedtls_config.h" 2>/dev/null; then
+        if [ "$OPT_STATIC" = 1 ]; then
+            [ -f "$SYSROOT_DIR/usr/lib/libmbedtls.a" ] && return
+        else
+            [ -f "$SYSROOT_DIR/usr/lib/libmbedtls.so" ] && return
+        fi
     fi
 
     echo "Building mbedtls..."
@@ -517,6 +571,7 @@ build_mbedtls() {
         sed -i 's|^//#define MBEDTLS_SSL_DTLS_SRTP|#define MBEDTLS_SSL_DTLS_SRTP|' "$config_h" 2>/dev/null || \
         echo "#define MBEDTLS_SSL_DTLS_SRTP" >> "$config_h"
     fi
+    sed -i 's|^//#define MBEDTLS_THREADING_C|#define MBEDTLS_THREADING_C|; s|^//#define MBEDTLS_THREADING_PTHREAD|#define MBEDTLS_THREADING_PTHREAD|' "$config_h"
     # Use /dev/urandom instead of /dev/random to avoid blocking on low-entropy devices
     sed -i 's|#define MBEDTLS_PLATFORM_DEV_RANDOM "/dev/random"|#define MBEDTLS_PLATFORM_DEV_RANDOM "/dev/urandom"|' \
         "$src/include/mbedtls/platform.h"
@@ -569,7 +624,7 @@ build_opus() {
     fi
     local shared_flag="--disable-static --enable-shared"
     [ "$OPT_STATIC" = 1 ] && shared_flag="--enable-static --disable-shared"
-    run opus-configure ./configure --host=mipsel-linux --prefix="$SYSROOT_DIR/usr" \
+    run opus-configure ./configure --host=$OPUS_HOST --prefix="$SYSROOT_DIR/usr" \
         $shared_flag --disable-doc --disable-extra-programs \
         CC="${CROSS_COMPILE}gcc"
     run opus-build make -j"$JOBS"
@@ -580,9 +635,9 @@ build_opus() {
 build_faac() {
     local src="$DEPS_DIR/faac"
     if [ "$OPT_STATIC" = 1 ]; then
-        [ -f "$SYSROOT_DIR/usr/lib/libfaac.a" ] && return
+        [ -f "$SYSROOT_DIR/usr/lib/libfaac.a" ] && [ -f "$SYSROOT_DIR/usr/lib/libfaad3.a" ] && return
     else
-        [ -f "$SYSROOT_DIR/usr/lib/libfaac.so" ] && return
+        [ -f "$SYSROOT_DIR/usr/lib/libfaac.so" ] && [ -f "$SYSROOT_DIR/usr/lib/libfaad3.so" ] && return
     fi
 
     echo "Building faac..."
@@ -596,8 +651,8 @@ ar = '${CROSS_COMPILE}ar'
 strip = '${CROSS_COMPILE}strip'
 [host_machine]
 system = 'linux'
-cpu_family = 'mips'
-cpu = 'mips32'
+cpu_family = '$MESON_CPU_FAMILY'
+cpu = '$MESON_CPU'
 endian = 'little'
 MESON
     local libtype=shared
@@ -606,6 +661,9 @@ MESON
     run faac-setup meson setup build-cross --cross-file "$crossfile" \
         --prefix="$SYSROOT_DIR/usr" \
         -Dfrontend=false -Dmax-channels=2 \
+        -Dencoder=true -Ddecoder=true -Dmuxer=false -Dresampler=false \
+        -Dmuxer-video=false -Dmuxer-fragmented=false -Dmuxer-chapters=false \
+        -Dencoder-drc=false -Ddecoder-drc=false -Ddecoder-dab=false -Ddecoder-ps=false \
         -Ddefault_library="$libtype"
     run faac-build ninja -C build-cross -j"$JOBS"
     run faac-install ninja -C build-cross install
@@ -636,31 +694,6 @@ H
 #define memcpy_P memcpy
 #endif
 H
-}
-
-build_helix_aac() {
-    local src="$DEPS_DIR/ESP8266Audio/src/libhelix-aac"
-    local ext=so other=a
-    if [ "$OPT_STATIC" = 1 ]; then ext=a; other=so; fi
-    # Same trap libschrift documents below: with both variants in the
-    # sysroot the linker prefers .so and quietly defeats --static.
-    rm -f "$SYSROOT_DIR/usr/lib/libhelix-aac.$other"
-    [ -f "$SYSROOT_DIR/usr/lib/libhelix-aac.$ext" ] && return
-
-    echo "Building libhelix-aac..."
-    setup_helix_stubs
-    local stubdir="$DEPS_DIR/helix-stubs"
-    local objs=""
-    for f in "$src"/*.c; do
-        ${CROSS_COMPILE}gcc -Os -fPIC -DUSE_DEFAULT_STDLIB -I"$stubdir" -I"$src" -c "$f" -o "${f%.c}.o"
-        objs="$objs ${f%.c}.o"
-    done
-    if [ "$OPT_STATIC" = 1 ]; then
-        ${CROSS_COMPILE}ar rcs "$SYSROOT_DIR/usr/lib/libhelix-aac.a" $objs
-    else
-        ${CROSS_COMPILE}gcc -shared -o "$SYSROOT_DIR/usr/lib/libhelix-aac.so" $objs
-    fi
-    cp -f "$src"/*.h "$SYSROOT_DIR/usr/include/"
 }
 
 build_helix_mp3() {
@@ -813,7 +846,7 @@ build_libsrt() {
         -DCMAKE_C_COMPILER="${CROSS_COMPILE}gcc" \
         -DCMAKE_CXX_COMPILER="${CROSS_COMPILE}g++" \
         -DCMAKE_SYSTEM_NAME=Linux \
-        -DCMAKE_SYSTEM_PROCESSOR=mips \
+        -DCMAKE_SYSTEM_PROCESSOR=$CMAKE_PROC \
         -DCMAKE_FIND_ROOT_PATH="$SYSROOT_DIR" \
         -DCMAKE_INSTALL_PREFIX="$SYSROOT_DIR/usr" \
         -DENABLE_APPS=OFF \
@@ -863,6 +896,7 @@ build_raptor_hal() {
         PLATFORM="$PLATFORM_UPPER" \
         CROSS_COMPILE="$CROSS_COMPILE" \
         INGENIC_HEADERS="$src/ingenic-headers" \
+        HDAL_INCLUDE="$SYSROOT_DIR/usr/include/hdal" \
         $([ "$OPT_DEBUG" = 1 ] && echo "DEBUG=1") \
         $([ "$OPT_IVS" = 1 ] && echo "CXX=${CROSS_COMPILE}g++ JZDL_INCLUDE=$src/ingenic-headers/Txx/jzdl PERSONDET=1") \
         -j"$JOBS"
@@ -901,14 +935,19 @@ build_compy() {
     mkdir -p "$SYSROOT_DIR/usr/include/compy"
     cp -f "$src/include/compy.h" "$SYSROOT_DIR/usr/include/"
     cp -a "$src/include/compy/"* "$SYSROOT_DIR/usr/include/compy/"
-    # Header-only transitive deps
+    # Header-only transitive deps: fetched into the build dir, or taken
+    # from the seed when FETCHCONTENT_SOURCE_DIR pointed cmake there.
+    local depsrc
     for dep in slice99 datatype99 interface99 metalang99; do
-        [ -d "$builddir/_deps/${dep}-src" ] && \
-            cp -f "$builddir/_deps/${dep}-src/"*.h "$SYSROOT_DIR/usr/include/"
+        depsrc="$builddir/_deps/${dep}-src"
+        [ -d "$depsrc" ] || depsrc="$src/build/_deps/${dep}-src"
+        [ -d "$depsrc" ] || continue
+        cp -f "$depsrc/"*.h "$SYSROOT_DIR/usr/include/" 2>/dev/null || true
+        if [ "$dep" = metalang99 ] && [ -d "$depsrc/include" ]; then
+            cp -f "$depsrc/include/metalang99.h" "$SYSROOT_DIR/usr/include/"
+            cp -a "$depsrc/include/metalang99" "$SYSROOT_DIR/usr/include/"
+        fi
     done
-    [ -d "$builddir/_deps/metalang99-src/include" ] && \
-        cp -f "$builddir/_deps/metalang99-src/include/metalang99.h" "$SYSROOT_DIR/usr/include/" && \
-        cp -a "$builddir/_deps/metalang99-src/include/metalang99" "$SYSROOT_DIR/usr/include/"
 
     cd "$SCRIPT_DIR"
 }
@@ -928,13 +967,13 @@ setup_toolchain
 mkdir -p "$SYSROOT_DIR/usr/lib" "$SYSROOT_DIR/usr/include" "$SYSROOT_DIR/lib" "$LOG_DIR"
 
 # Clone all repos
-clone_repo ingenic-lib  https://github.com/gtxaspec/ingenic-lib     "$INGENIC_LIB_VERSION"
-clone_repo raptor-hal   https://github.com/gtxaspec/raptor-hal       "$RAPTOR_HAL_VERSION"  submodules
+[ "$VENDOR" = ingenic ] && clone_repo ingenic-lib https://github.com/gtxaspec/ingenic-lib "$INGENIC_LIB_VERSION"
+clone_repo raptor-hal   https://github.com/gtxaspec/raptor-hal       "$RAPTOR_HAL_VERSION"  $([ "$VENDOR" = ingenic ] && echo submodules)
 clone_repo raptor-ipc   https://github.com/gtxaspec/raptor-ipc       "$RAPTOR_IPC_VERSION"
 clone_repo raptor-common https://github.com/gtxaspec/raptor-common   "$RAPTOR_COMMON_VERSION"
 clone_repo compy        https://github.com/gtxaspec/compy            "$COMPY_VERSION"
 clone_repo libschrift   https://github.com/tomolt/libschrift         "$SCHRIFT_VERSION"
-[ "$OPT_RFS" = 1 ] && clone_repo media-server https://github.com/ireader/media-server      HEAD
+[ "$OPT_RFS" = 1 ] && clone_repo media-server https://github.com/ireader/media-server      "$MEDIA_SERVER_VERSION"
 
 # live555 — download tarball (not a git repo); only needed for rsd-555
 LIVE555_VERSION=2026.07.23
@@ -946,19 +985,20 @@ fi
 [ "$OPT_TLS" = 1 ] && clone_repo mbedtls https://github.com/Mbed-TLS/mbedtls "$MBEDTLS_VERSION" submodules
 [ "$OPT_TLS" = 1 ] && [ "$OPT_ALT" = 1 ] && clone_repo jz-crypto https://github.com/gtxaspec/jz-crypto "$JZ_CRYPTO_VERSION"
 [ "$OPT_OPUS" = 1 ] && clone_repo opus https://github.com/xiph/opus "v$OPUS_VERSION"
-[ "$OPT_AAC" = 1 ] && clone_repo faac https://github.com/knik0/faac "$FAAC_VERSION"
-if [ "$OPT_AAC" = 1 ] || [ "$OPT_MP3" = 1 ]; then
-    clone_repo ESP8266Audio https://github.com/earlephilhower/ESP8266Audio "$HELIX_VERSION"
-fi
+[ "$OPT_AAC" = 1 ] && clone_repo faac https://github.com/FreewareAdvancedAudio/faac "$FAAC_VERSION"
+[ "$OPT_MP3" = 1 ] && clone_repo ESP8266Audio https://github.com/earlephilhower/ESP8266Audio "$HELIX_VERSION"
 [ "$OPT_SRT" = 1 ] && clone_repo srt https://github.com/Haivision/srt "$LIBSRT_VERSION"
 
 # Build deps in order
-build_ingenic_lib
-build_libc_shim
+if [ "$VENDOR" = novatek ]; then
+    build_novatek_hdal
+else
+    build_ingenic_lib
+    build_libc_shim
+fi
 [ "$OPT_TLS" = 1 ]  && build_mbedtls
 [ "$OPT_OPUS" = 1 ] && build_opus
 [ "$OPT_AAC" = 1 ]  && build_faac
-[ "$OPT_AAC" = 1 ]  && build_helix_aac
 [ "$OPT_MP3" = 1 ]  && build_helix_mp3
 build_schrift
 [ "$OPT_RSD555" = 1 ] && build_live555
@@ -989,7 +1029,7 @@ echo ""
 # "resolution sub id not in object file". ccache makes the
 # recompile cheap; determinism is worth more than incrementality
 # in a standalone build.
-find "$SCRIPT_DIR" -name '*.o' -not -path "$DEPS_DIR/*" -delete
+find "$SCRIPT_DIR" -name '*.o' -not -path "$SCRIPT_DIR/.deps*" -delete
 
 echo "Building raptor daemons..."
 
@@ -1002,8 +1042,11 @@ if [ "$PLATFORM" = "a1" ]; then
     if [ "$OPT_RFS" != 1 ]; then
         echo "WARNING: --no-rfs on A1 leaves no video producer (RFS is A1's source)"
     fi
+elif [ "$VENDOR" = novatek ]; then
+    # The HDAL backend has no IR or IVS yet.
+    TARGETS="rvd rsd rad rhd rod rmr rtd raptorctl ringdump rac rverify"
 else
-    TARGETS="rvd rsd rad rhd rod ric rmr rmd rwc raptorctl ringdump rac rverify"
+    TARGETS="rvd rsd rad rhd rod ric rmr rmd rtd rwc raptorctl ringdump rac rverify"
 fi
 [ "$OPT_RFS" = 1 ] && TARGETS="$TARGETS rfs"
 # RPD needs neither the HAL nor the vendor SDK, so it builds on any platform.
@@ -1041,10 +1084,11 @@ make -j"$JOBS" \
     PLATFORM="$PLATFORM_UPPER" \
     CROSS_COMPILE="$CROSS_COMPILE" \
     SYSROOT="$SYSROOT_DIR" \
-    HAL_DIR=".deps/raptor-hal" \
-    IPC_DIR=".deps/raptor-ipc" \
-    COMMON_DIR=".deps/raptor-common" \
-    COMPY_DIR=".deps/compy" \
+    HAL_DIR="${DEPS_DIR#$SCRIPT_DIR/}/raptor-hal" \
+    IPC_DIR="${DEPS_DIR#$SCRIPT_DIR/}/raptor-ipc" \
+    COMMON_DIR="${DEPS_DIR#$SCRIPT_DIR/}/raptor-common" \
+    COMPY_DIR="${DEPS_DIR#$SCRIPT_DIR/}/compy" \
+    HDAL_INCLUDE="$SYSROOT_DIR/usr/include/hdal" \
     LIB_HAL_VIDEO="$HAL_VIDEO" \
     LIB_HAL_AUDIO="$HAL_AUDIO" \
     LIB_IPC="$LINK_IPC" \
@@ -1071,7 +1115,7 @@ make -j"$JOBS" \
 
 # Collect binaries
 mkdir -p "$SCRIPT_DIR/build"
-for d in rvd rsd rad rhd rod ric rmr rmd rfs rpd rwc rwd rsp rsr rsd-555 raptorctl ringdump rac rverify; do
+for d in rvd rsd rad rhd rod ric rmr rmd rtd rfs rpd rwc rwd rsp rsr rsd-555 raptorctl ringdump rac rverify; do
     [ -f "$SCRIPT_DIR/$d/$d" ] && cp -f "$SCRIPT_DIR/$d/$d" "$SCRIPT_DIR/build/"
 done
 

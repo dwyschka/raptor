@@ -54,6 +54,9 @@ static struct {
 	/* ISP */
 	int set_brightness;
 	int brightness_stored;
+	/* isp_get_knob_caps: 1 has an auto mode, 2 has none */
+	int caps_mode;
+	int mode_set_ret;
 
 	/* Ring header republishes, and the channel of the last one */
 	int publish_count;
@@ -177,11 +180,33 @@ static int rec_isp_set_brightness(void *ctx, int val)
 	return rec.return_val;
 }
 
-static int rec_isp_get_brightness(void *ctx, uint8_t *val)
+static int rec_isp_get_brightness(void *ctx, int *val)
 {
 	(void)ctx;
-	*val = (uint8_t)rec.brightness_stored;
+	*val = rec.brightness_stored;
 	return 0;
+}
+
+/* Brightness 0..100 around 50, as an Infinity6C publishes it. */
+static int rec_isp_get_knob_caps(void *ctx, const char *name, rss_isp_knob_t *caps)
+{
+	(void)ctx;
+	if (strcmp(name, "brightness") != 0)
+		return RSS_ERR_NOTSUP;
+	caps->min = 0;
+	caps->max = 100;
+	caps->neutral = 50;
+	caps->has_auto = rec.caps_mode == 1;
+	caps->enabled = true;
+	caps->overridden = rec.caps_mode == 2;
+	return RSS_OK;
+}
+
+static int rec_isp_set_running_mode(void *ctx, rss_isp_mode_t mode)
+{
+	(void)ctx;
+	(void)mode;
+	return rec.mode_set_ret;
 }
 
 /* WB mock that preserves state for merge testing */
@@ -200,6 +225,28 @@ static int rec_isp_set_wb(void *ctx, rss_wb_config_t *wb)
 	wb_state = *wb;
 	rec.call_count++;
 	return rec.return_val;
+}
+
+/* The manual RGB coefficients, which are a different control from the AWB
+ * gains above and on a different scale. Only the T41 has a getter for them. */
+static uint16_t coefft_state[3];
+
+static int rec_isp_get_rgb_coefft(void *ctx, uint16_t *r, uint16_t *g, uint16_t *b)
+{
+	(void)ctx;
+	*r = coefft_state[0];
+	*g = coefft_state[1];
+	*b = coefft_state[2];
+	return 0;
+}
+
+static int rec_isp_set_rgb_coefft(void *ctx, uint16_t r, uint16_t g, uint16_t b)
+{
+	(void)ctx;
+	coefft_state[0] = r;
+	coefft_state[1] = g;
+	coefft_state[2] = b;
+	return 0;
 }
 
 /* ── Stubs for pipeline/OSD/IVS functions ── */
@@ -230,6 +277,37 @@ void rvd_stream_stop(rvd_state_t *st, int idx)
 	(void)idx;
 }
 
+/* Extra-stream attach/detach live in the pipeline; the integration suite
+ * drives them. Here an extra is present exactly when the fixture puts it
+ * in streams[]. */
+int rvd_extra_index(const rvd_state_t *st, int slot)
+{
+	for (int i = 0; i < st->stream_count; i++)
+		if (st->streams[i].is_extra && st->streams[i].extra_slot == slot)
+			return i;
+	return -1;
+}
+
+int rvd_extra_attach(rvd_state_t *st)
+{
+	(void)st;
+	return 0;
+}
+
+void rvd_extra_detach(rvd_state_t *st)
+{
+	(void)st;
+}
+
+int rvd_sensor_main(const rvd_state_t *st, int sensor_idx)
+{
+	for (int i = 0; i < st->stream_count; i++)
+		if (!st->streams[i].is_jpeg && !st->streams[i].is_extra &&
+		    st->streams[i].sensor_idx == sensor_idx)
+			return i;
+	return -1;
+}
+
 /*
  * Recorded, not discarded: republishing the ring header is the whole point
  * of the set-fps path, and nothing else in the daemon's reach observes it.
@@ -251,22 +329,16 @@ void rvd_osd_set_privacy(rvd_state_t *st, bool enable, int stream)
 	}
 }
 
-void rvd_osd_calc_position(int sw, int sh, int rw, int rh, const char *p, int *x, int *y)
-{
-	(void)sw;
-	(void)sh;
-	(void)rw;
-	(void)rh;
-	(void)p;
-	*x = 0;
-	*y = 0;
-}
+/* One region the osd-show tests can act on. Anything else is "not found",
+ * which is the answer for a name no stream carries. */
+static rvd_osd_region_t test_region;
 
 rvd_osd_region_t *rvd_osd_find_region(rvd_state_t *st, int s, const char *n)
 {
 	(void)st;
 	(void)s;
-	(void)n;
+	if (n && strcmp(n, "logo") == 0)
+		return &test_region;
 	return NULL;
 }
 
@@ -284,6 +356,26 @@ void *rvd_ivs_thread(void *arg)
 {
 	(void)arg;
 	return NULL;
+}
+
+bool rvd_ivs_owns_fs(rvd_state_t *st, int fs_chn)
+{
+	(void)st;
+	(void)fs_chn;
+	return false;
+}
+
+int rvd_ivs_grab_raw(rvd_state_t *st, uint8_t *buf, size_t cap, uint32_t *size, uint32_t *w,
+		     uint32_t *h, int timeout_ms)
+{
+	(void)st;
+	(void)buf;
+	(void)cap;
+	(void)size;
+	(void)w;
+	(void)h;
+	(void)timeout_ms;
+	return -1;
 }
 
 /* ── Test fixture ── */
@@ -320,6 +412,7 @@ static void setup(void)
 	ops.enc_get_color2grey = (void *)rec_enc_get_color2grey;
 	ops.isp_set_brightness = (void *)rec_isp_set_brightness;
 	ops.isp_get_brightness = (void *)rec_isp_get_brightness;
+	ops.isp_set_running_mode = (void *)rec_isp_set_running_mode;
 	ops.isp_get_wb = rec_isp_get_wb;
 	ops.isp_set_wb = (void *)rec_isp_set_wb;
 
@@ -387,6 +480,12 @@ static void setup(void)
 
 static void teardown(void)
 {
+	/* a command that restarts IVS starts its (stub) thread; rvd joins it
+	 * at shutdown, so the test has to as well */
+	if (st.ivs_tid) {
+		pthread_join(st.ivs_tid, NULL);
+		st.ivs_tid = 0;
+	}
 	rss_config_free(test_cfg);
 	rss_hal_destroy(test_hal);
 	pthread_mutex_destroy(&st.osd_lock);
@@ -997,6 +1096,111 @@ TEST set_wb_gain_only_preserves_mode(void)
 	PASS();
 }
 
+TEST set_wb_carries_the_pair_and_a_green(void)
+{
+	setup();
+	wb_state.mode = RSS_WB_MANUAL;
+	rec.return_val = 0;
+	/*
+	 * The vendor AWB gain is a red/blue pair measured against green, so
+	 * white balance has no green to carry. The T41 used to route manual
+	 * WB through the RGB channel offsets instead, which is a different
+	 * control on a different scale and took a green it was never given.
+	 */
+	call("{\"cmd\":\"set-wb\",\"mode\":\"manual\",\"r_gain\":400,\"b_gain\":200}");
+	ASSERT_EQ(400, wb_state.r_gain);
+	ASSERT_EQ(200, wb_state.b_gain);
+	ASSERT(strstr(resp, "\"r_gain\":400") != NULL);
+	ASSERT(strstr(resp, "\"b_gain\":200") != NULL);
+	ASSERT(strstr(resp, "\"g_gain\"") != NULL);
+	teardown();
+	PASS();
+}
+
+TEST set_rgb_coefft_keeps_the_channels_it_is_not_given(void)
+{
+	setup();
+	ops.isp_get_awb_rgb_coefft = rec_isp_get_rgb_coefft;
+	ops.isp_set_awb_rgb_coefft = rec_isp_set_rgb_coefft;
+	coefft_state[0] = 1025;
+	coefft_state[1] = 1017;
+	coefft_state[2] = 1015;
+	call("{\"cmd\":\"set-rgb-coefft\",\"r_coefft\":256,\"b_coefft\":256}");
+	ASSERT_EQm("red set", 256, coefft_state[0]);
+	ASSERT_EQm("green untouched", 1017, coefft_state[1]);
+	ASSERT_EQm("blue set", 256, coefft_state[2]);
+	teardown();
+	PASS();
+}
+
+TEST get_rgb_coefft_answers_notsup_without_the_op(void)
+{
+	setup();
+	/* The base mock has no coefficient getter, as every platform but the
+	 * T41 has none either: the verb must say so, not answer zeros. */
+	call("{\"cmd\":\"get-rgb-coefft\"}");
+	ASSERT(strstr(resp, "not supported") != NULL);
+	teardown();
+	PASS();
+}
+
+TEST get_rgb_coefft_reports_the_coefficients(void)
+{
+	setup();
+	ops.isp_get_awb_rgb_coefft = rec_isp_get_rgb_coefft;
+	coefft_state[0] = 1024;
+	coefft_state[1] = 512;
+	coefft_state[2] = 768;
+	call("{\"cmd\":\"get-rgb-coefft\"}");
+	ASSERT(strstr(resp, "\"r_coefft\":1024") != NULL);
+	ASSERT(strstr(resp, "\"g_coefft\":512") != NULL);
+	ASSERT(strstr(resp, "\"b_coefft\":768") != NULL);
+	teardown();
+	PASS();
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ *  osd-show records intent, not just current visibility
+ * ══════════════════════════════════════════════════════════════════ */
+
+TEST osd_hide_marks_the_region_as_wanted_hidden(void)
+{
+	setup();
+	test_region = (rvd_osd_region_t){.active = true, .hal_handle = 1, .shown = true};
+	call("{\"cmd\":\"osd-show\",\"stream\":0,\"region\":\"logo\",\"show\":0}");
+	ASSERT_EQm("no longer shown", false, test_region.shown);
+	/*
+	 * Without this the OSD check re-shows any region that is not shown as
+	 * soon as its producer pushes a frame, so an image element came back
+	 * on the next update while a text one stayed hidden only because rod
+	 * stops rendering it.
+	 */
+	ASSERT_EQm("hide was deliberate", true, test_region.want_hidden);
+	teardown();
+	PASS();
+}
+
+TEST osd_show_clears_the_wanted_hidden_mark(void)
+{
+	setup();
+	test_region = (rvd_osd_region_t){
+		.active = true, .hal_handle = 1, .shown = false, .want_hidden = true};
+	call("{\"cmd\":\"osd-show\",\"stream\":0,\"region\":\"logo\",\"show\":1}");
+	ASSERT_EQm("shown again", true, test_region.shown);
+	ASSERT_EQm("no longer held hidden", false, test_region.want_hidden);
+	teardown();
+	PASS();
+}
+
+TEST osd_show_on_an_unknown_region_says_so(void)
+{
+	setup();
+	call("{\"cmd\":\"osd-show\",\"stream\":0,\"region\":\"nosuch\",\"show\":0}");
+	ASSERT(strstr(resp, "region not active") != NULL);
+	teardown();
+	PASS();
+}
+
 TEST get_wb_returns_current_state(void)
 {
 	setup();
@@ -1007,8 +1211,38 @@ TEST get_wb_returns_current_state(void)
 	call("{\"cmd\":\"get-wb\"}");
 	ASSERT(strstr(resp, "\"mode\":\"cloudy\"") != NULL);
 	ASSERT(strstr(resp, "\"r_gain\":111") != NULL);
-	ASSERT(strstr(resp, "\"g_gain\":222") != NULL);
 	ASSERT(strstr(resp, "\"b_gain\":333") != NULL);
+	teardown();
+	PASS();
+}
+
+/* A HAL without white balance: get-wb says so instead of "ok" with zeros */
+TEST get_wb_without_a_hal_op_is_not_supported(void)
+{
+	setup();
+	ops.isp_get_wb = NULL;
+	call("{\"cmd\":\"get-wb\"}");
+	ASSERT(strstr(resp, "\"status\":\"error\"") != NULL);
+	ASSERT(strstr(resp, "not supported") != NULL);
+	ASSERT(strstr(resp, "\"r_gain\"") == NULL);
+	teardown();
+	PASS();
+}
+
+static int fail_isp_get_wb(void *ctx, rss_wb_config_t *wb)
+{
+	(void)ctx;
+	(void)wb;
+	return -1;
+}
+
+/* A HAL whose read fails: an error, not a made-up state */
+TEST get_wb_hal_failure_is_an_error(void)
+{
+	setup();
+	ops.isp_get_wb = fail_isp_get_wb;
+	call("{\"cmd\":\"get-wb\"}");
+	ASSERT(strstr(resp, "get-wb failed") != NULL);
 	teardown();
 	PASS();
 }
@@ -1016,6 +1250,115 @@ TEST get_wb_returns_current_state(void)
 /* ══════════════════════════════════════════════════════════════════
  *  ISP set→get roundtrip through ctrl handler
  * ══════════════════════════════════════════════════════════════════ */
+
+/* "auto" reaches the HAL as RSS_ISP_AUTO where the knob has an auto mode */
+TEST isp_knob_auto_with_caps(void)
+{
+	setup();
+	rec.caps_mode = 1;
+	ops.isp_get_knob_caps = rec_isp_get_knob_caps;
+	call("{\"cmd\":\"set-brightness\",\"value\":\"auto\"}");
+	ASSERT(rss_ctrl_resp_is_ok(resp));
+	ASSERT_EQ(RSS_ISP_AUTO, rec.set_brightness);
+	teardown();
+	PASS();
+}
+
+/* ...and is refused, with the HAL untouched, where it has none */
+TEST isp_knob_auto_refused_without_auto_mode(void)
+{
+	setup();
+	rec.caps_mode = 2;
+	ops.isp_get_knob_caps = rec_isp_get_knob_caps;
+	call("{\"cmd\":\"set-brightness\",\"value\":\"auto\"}");
+	ASSERT_FALSE(rss_ctrl_resp_is_ok(resp));
+	ASSERT_EQ(0, rec.call_count);
+	teardown();
+	PASS();
+}
+
+/* ...or where the HAL publishes no caps: its setters would take the
+ * sentinel for a number */
+TEST isp_knob_auto_refused_without_caps(void)
+{
+	setup();
+	call("{\"cmd\":\"set-brightness\",\"value\":\"auto\"}");
+	ASSERT_FALSE(rss_ctrl_resp_is_ok(resp));
+	ASSERT_EQ(0, rec.call_count);
+	teardown();
+	PASS();
+}
+
+/* A word other than auto is not a value */
+TEST isp_knob_rejects_other_words(void)
+{
+	setup();
+	rec.caps_mode = 1;
+	ops.isp_get_knob_caps = rec_isp_get_knob_caps;
+	call("{\"cmd\":\"set-brightness\",\"value\":\"bright\"}");
+	ASSERT_FALSE(rss_ctrl_resp_is_ok(resp));
+	ASSERT_EQ(0, rec.call_count);
+	teardown();
+	PASS();
+}
+
+/* A number at or past INT_MIN is RSS_ISP_AUTO once parsed: refused, so the
+ * sentinel cannot reach a HAL without the caps check */
+TEST isp_knob_refuses_a_number_at_int_min(void)
+{
+	setup();
+	call("{\"cmd\":\"set-brightness\",\"value\":-99999999999}");
+	ASSERT_FALSE(rss_ctrl_resp_is_ok(resp));
+	ASSERT(strstr(resp, "out of range") != NULL);
+	ASSERT_EQ(0, rec.call_count);
+	teardown();
+	PASS();
+}
+
+/* A knob in auto reads back as the neutral, named in "auto"; caps give the
+ * range in the knob's own units */
+TEST isp_get_reports_auto_and_caps(void)
+{
+	setup();
+	rec.caps_mode = 1;
+	rec.brightness_stored = RSS_ISP_AUTO;
+	ops.isp_get_knob_caps = rec_isp_get_knob_caps;
+	call("{\"cmd\":\"get-isp\"}");
+	ASSERT(strstr(resp, "\"brightness\":50") != NULL);
+	ASSERT(strstr(resp, "\"auto\":[\"brightness\"]") != NULL);
+	ASSERT(strstr(resp, "\"caps\":{\"brightness\":{\"min\":0,\"max\":100,\"neutral\":50,"
+			    "\"auto\":true,\"enabled\":true,\"overridden\":false}}") != NULL);
+	teardown();
+	PASS();
+}
+
+/* A knob the tuning overrides says so in its caps, for a client to show as
+ * not applied */
+TEST isp_get_reports_an_overridden_knob(void)
+{
+	setup();
+	rec.caps_mode = 2;
+	rec.brightness_stored = 60;
+	ops.isp_get_knob_caps = rec_isp_get_knob_caps;
+	call("{\"cmd\":\"get-isp\"}");
+	ASSERT(strstr(resp, "\"brightness\":60") != NULL);
+	ASSERT(strstr(resp, "\"overridden\":true") != NULL);
+	teardown();
+	PASS();
+}
+
+/* A number in the knob's own units round-trips as it did */
+TEST isp_get_without_caps_has_empty_lists(void)
+{
+	setup();
+	rec.brightness_stored = 140;
+	call("{\"cmd\":\"get-isp\"}");
+	ASSERT(strstr(resp, "\"brightness\":140") != NULL);
+	ASSERT(strstr(resp, "\"auto\":[]") != NULL);
+	ASSERT(strstr(resp, "\"caps\":{}") != NULL);
+	teardown();
+	PASS();
+}
 
 TEST isp_brightness_roundtrip(void)
 {
@@ -1027,6 +1370,20 @@ TEST isp_brightness_roundtrip(void)
 
 	call("{\"cmd\":\"get-isp\"}");
 	ASSERT(strstr(resp, "\"brightness\":200") != NULL);
+	teardown();
+	PASS();
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ *  Running mode: a switch the HAL reports as failed is an error
+ * ══════════════════════════════════════════════════════════════════ */
+
+TEST mode_hal_failure_is_error(void)
+{
+	setup();
+	rec.mode_set_ret = -5;
+	call("{\"cmd\":\"set-running-mode\",\"value\":\"night\"}");
+	ASSERT_FALSE(rss_ctrl_resp_is_ok(resp));
 	teardown();
 	PASS();
 }
@@ -1136,6 +1493,30 @@ TEST ivs_detections_blocked_when_inactive(void)
 	PASS();
 }
 
+/* rmd's tracker reads the frame the boxes are in and when they were made. */
+TEST ivs_detections_report_frame_and_time(void)
+{
+	setup();
+	atomic_store(&st.ivs_active, true);
+	st.ivs_w = 640;
+	st.ivs_h = 360;
+	memset(&st.ivs_detections, 0, sizeof(st.ivs_detections));
+	st.ivs_detections.count = 1;
+	st.ivs_detections.timestamp = 123456789;
+	st.ivs_detections.detections[0].box.p0_x = 10;
+	st.ivs_detections.detections[0].box.p1_x = 50;
+	st.ivs_detections.detections[0].class_id = 2;
+	call("{\"cmd\":\"ivs-detections\"}");
+	ASSERT(strstr(resp, "\"width\":640") != NULL);
+	ASSERT(strstr(resp, "\"height\":360") != NULL);
+	ASSERT(strstr(resp, "\"timestamp\":123456789") != NULL);
+	ASSERT(strstr(resp, "\"x1\":50") != NULL);
+	ASSERT(strstr(resp, "\"class\":2") != NULL);
+	atomic_store(&st.ivs_active, false);
+	teardown();
+	PASS();
+}
+
 TEST ivs_set_sensitivity_blocked_when_inactive(void)
 {
 	setup();
@@ -1155,6 +1536,70 @@ TEST ivs_status_works_regardless_of_active(void)
 	ASSERT(strstr(resp, "\"ok\"") != NULL);
 	ASSERT(strstr(resp, "\"active\":false") != NULL);
 	ASSERT(strstr(resp, "\"motion\":true") != NULL);
+	teardown();
+	PASS();
+}
+
+/* A vendor IVS channel keeps the frame size it was created with: a live
+ * resize of the stream it watches is refused and nothing is changed. */
+TEST set_resolution_refused_under_vendor_ivs(void)
+{
+	setup();
+	st.ivs_fs_chn = st.streams[1].fs_chn;
+	atomic_store(&st.ivs_active, true);
+	st.ivs_algo_handle = (void *)&st; /* any non-NULL: never dereferenced here */
+	uint32_t w = st.streams[1].enc_cfg.width, h = st.streams[1].enc_cfg.height;
+	uint32_t fw = st.streams[1].fs_cfg.width;
+	call("{\"cmd\":\"set-resolution\",\"channel\":1,\"width\":1280,\"height\":720}");
+	ASSERT(strstr(resp, "\"error\"") != NULL);
+	ASSERT(strstr(resp, "motion detection uses this stream") != NULL);
+	ASSERT_EQ(w, st.streams[1].enc_cfg.width);
+	ASSERT_EQ(h, st.streams[1].enc_cfg.height);
+	ASSERT_EQ(fw, st.streams[1].fs_cfg.width);
+	ASSERT(atomic_load(&st.ivs_active));
+	st.ivs_algo_handle = NULL;
+	teardown();
+	PASS();
+}
+
+/* After stream-stop the vendor object still exists with its old size even
+ * though ivs_active is false: still refused. */
+TEST set_resolution_refused_with_vendor_object_while_inactive(void)
+{
+	setup();
+	st.ivs_fs_chn = st.streams[1].fs_chn;
+	atomic_store(&st.ivs_active, false);
+	st.jzdl_handle = (void *)&st;
+	call("{\"cmd\":\"set-resolution\",\"channel\":1,\"width\":1280,\"height\":720}");
+	ASSERT(strstr(resp, "motion detection uses this stream") != NULL);
+	st.jzdl_handle = NULL;
+	teardown();
+	PASS();
+}
+
+/* A start that failed leaves ivs_active set but no object: nothing to
+ * protect, so not refused. */
+TEST set_resolution_not_refused_when_vendor_start_failed(void)
+{
+	setup();
+	st.ivs_fs_chn = st.streams[1].fs_chn;
+	atomic_store(&st.ivs_active, true);
+	call("{\"cmd\":\"set-resolution\",\"channel\":1,\"width\":1280,\"height\":720}");
+	ASSERT(strstr(resp, "motion detection uses this stream") == NULL);
+	teardown();
+	PASS();
+}
+
+/* Motion on another stream does not block resizing this one. */
+TEST set_resolution_other_stream_not_refused(void)
+{
+	setup();
+	st.ivs_fs_chn = st.streams[1].fs_chn;
+	atomic_store(&st.ivs_active, true);
+	st.ivs_algo_handle = (void *)&st;
+	call("{\"cmd\":\"set-resolution\",\"channel\":0,\"width\":1280,\"height\":720}");
+	ASSERT(strstr(resp, "motion detection uses this stream") == NULL);
+	st.ivs_algo_handle = NULL;
 	teardown();
 	PASS();
 }
@@ -1273,10 +1718,30 @@ SUITE(ctrl_suite)
 	/* WB partial merge */
 	RUN_TEST(set_wb_mode_only_preserves_gains);
 	RUN_TEST(set_wb_gain_only_preserves_mode);
+	RUN_TEST(set_wb_carries_the_pair_and_a_green);
+	RUN_TEST(set_rgb_coefft_keeps_the_channels_it_is_not_given);
+	RUN_TEST(get_rgb_coefft_answers_notsup_without_the_op);
+	RUN_TEST(get_rgb_coefft_reports_the_coefficients);
 	RUN_TEST(get_wb_returns_current_state);
+	RUN_TEST(get_wb_without_a_hal_op_is_not_supported);
+	RUN_TEST(get_wb_hal_failure_is_an_error);
+
+	/* osd-show intent */
+	RUN_TEST(osd_hide_marks_the_region_as_wanted_hidden);
+	RUN_TEST(osd_show_clears_the_wanted_hidden_mark);
+	RUN_TEST(osd_show_on_an_unknown_region_says_so);
 
 	/* ISP roundtrip */
 	RUN_TEST(isp_brightness_roundtrip);
+	RUN_TEST(isp_knob_auto_with_caps);
+	RUN_TEST(isp_knob_auto_refused_without_auto_mode);
+	RUN_TEST(isp_knob_auto_refused_without_caps);
+	RUN_TEST(isp_knob_rejects_other_words);
+	RUN_TEST(isp_knob_refuses_a_number_at_int_min);
+	RUN_TEST(isp_get_reports_auto_and_caps);
+	RUN_TEST(isp_get_reports_an_overridden_knob);
+	RUN_TEST(isp_get_without_caps_has_empty_lists);
+	RUN_TEST(mode_hal_failure_is_error);
 
 	/* Channel validation */
 	RUN_TEST(reject_negative_channel);
@@ -1291,8 +1756,13 @@ SUITE(ctrl_suite)
 
 	/* IVS gating */
 	RUN_TEST(ivs_detections_blocked_when_inactive);
+	RUN_TEST(ivs_detections_report_frame_and_time);
 	RUN_TEST(ivs_set_sensitivity_blocked_when_inactive);
 	RUN_TEST(ivs_status_works_regardless_of_active);
+	RUN_TEST(set_resolution_refused_under_vendor_ivs);
+	RUN_TEST(set_resolution_refused_with_vendor_object_while_inactive);
+	RUN_TEST(set_resolution_not_refused_when_vendor_start_failed);
+	RUN_TEST(set_resolution_other_stream_not_refused);
 
 	/* Dispatch / error */
 	RUN_TEST(unknown_command_returns_error);

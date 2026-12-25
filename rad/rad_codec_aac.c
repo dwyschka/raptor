@@ -24,6 +24,13 @@
 #include <faac.h>
 #include <rss_ipc.h>
 
+/* faac ABI 3 (faac 3.0) renamed FAAC_OBJ_LOW. */
+#if defined(FAAC_VERSION_MAJOR) && FAAC_VERSION_MAJOR >= 3
+#define RAD_FAAC_OBJ_LC FAAC_OBJ_LC
+#else
+#define RAD_FAAC_OBJ_LC FAAC_OBJ_LOW
+#endif
+
 typedef struct {
 	faac_encoder *handle;
 	int frame_fill;	     /* samples fed into the current encoder frame */
@@ -39,14 +46,17 @@ static int aac_init(rad_codec_ctx_t *ctx, rss_config_t *cfg, int sample_rate)
 	if (!st)
 		return -1;
 
-	int bitrate = rss_config_get_int(cfg, "audio", "bitrate", 128000);
-	if (bitrate > 256000)
-		bitrate = 256000;
+	/* ISO/IEC 14496-3 budgets 6144 bits per channel per 1024-sample
+	 * frame, so the ceiling scales with the sample rate. */
+	const int max_bitrate = sample_rate * 6144 / 1024;
+	int bitrate = rss_config_get_int(cfg, RAD_CFG_SECTION(ctx), "bitrate", 128000);
+	if (bitrate > max_bitrate)
+		bitrate = max_bitrate;
 
 	/* HE-AAC needs Fs >= 32kHz (the Fs/2 SBR core collapses below);
 	 * clamp an explicit request rather than failing encoder open. */
-	const char *profile = rss_config_get_str(cfg, "audio", "aac_profile", "lc");
-	enum faac_object_type object = FAAC_OBJ_LOW;
+	const char *profile = rss_config_get_str(cfg, RAD_CFG_SECTION(ctx), "aac_profile", "lc");
+	enum faac_object_type object = RAD_FAAC_OBJ_LC;
 	if (strcmp(profile, "he") == 0) {
 		if (sample_rate >= 32000) {
 			object = FAAC_OBJ_HE_AAC_V1;
@@ -61,21 +71,38 @@ static int aac_init(rad_codec_ctx_t *ctx, rss_config_t *cfg, int sample_rate)
 	}
 
 	faac_params params;
+	/* caller_size arrived with faac ABI 2. */
+#if defined(FAAC_VERSION_MAJOR) && (FAAC_VERSION_MAJOR >= 2)
+	faac_status status = faac_params_init(&params, (uint32_t)sizeof(params));
+#else
 	faac_status status = faac_params_init(&params);
+#endif
 	if (status != FAAC_OK) {
 		free(st);
 		return -1;
 	}
 	params.sample_rate = (uint32_t)sample_rate;
+	params.object_type = object;
+	params.bandwidth = 0; /* derive cutoff from bit_rate */
+	params.input_format = FAAC_INPUT_16BIT;
+#if FAAC_VERSION_MAJOR >= 3
+	/* ABI 3: bit_rate is whole-stream (same value for mono), raw is
+	 * MPEG-4 by definition, TNS/PNS are flags. Both on: 3.0 gates TNS
+	 * per frame, so it costs nothing measurable when it doesn't help.
+	 * Rate control stays ABR, the default. */
+	params.channels = 1;
+	params.stereo_mode = FAAC_STEREO_LR;
+	params.flags = FAAC_FLAG_TNS | FAAC_FLAG_PNS;
+	params.bit_rate = (uint32_t)bitrate;
+	params.stream_format = FAAC_STREAM_RAW;
+#else
 	params.num_channels = 1;
 	params.mpeg_version = FAAC_MPEG4;
-	params.object_type = object;
 	params.joint_mode = FAAC_JOINT_NONE;
 	params.use_tns = false;
 	params.bit_rate = (uint32_t)bitrate; /* per channel; mono */
-	params.bandwidth = 0;		     /* derive cutoff from bit_rate */
 	params.output_format = FAAC_STREAM_RAW;
-	params.input_format = FAAC_INPUT_16BIT;
+#endif
 
 	status = faac_encoder_open(&params, &st->handle);
 	if (status != FAAC_OK) {

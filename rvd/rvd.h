@@ -10,9 +10,20 @@
 #include <rss_ipc.h>
 #include <rss_common.h>
 #include <stdatomic.h>
+#include <stdio.h>
+
+#include "rvd_ivs_raw.h"
+
+#include "rvd_osd_pos.h"
 
 #define RVD_MAX_SENSORS		3
-#define RVD_MAX_STREAMS		(RVD_MAX_SENSORS * 4) /* main+sub+jpeg0+jpeg1 per sensor */
+/* Framesource slots per sensor (fs_chn = sensor * RVD_FS_PER_SENSOR + local).
+ * Local 0 is main and 1 is sub; every slot after that can carry an optional
+ * extra video stream ([streamN], N >= 2). */
+#define RVD_FS_PER_SENSOR 3
+#define RVD_MAX_EXTRA	  (RVD_MAX_SENSORS * (RVD_FS_PER_SENSOR - 2))
+/* main+sub+jpeg0+jpeg1 per sensor, + the extra streams */
+#define RVD_MAX_STREAMS		(RVD_MAX_SENSORS * 4 + RVD_MAX_EXTRA)
 #define RVD_MAX_JPEG		(RVD_MAX_SENSORS * 2)
 #define RVD_JPEG_STREAM_ID_BASE 0x20 /* JPEG ring stream_id namespace (video=idx, audio=0x10) */
 #define RVD_OSD_MAX_REGIONS	16
@@ -30,7 +41,7 @@ typedef struct {
 	rss_fs_config_t fs_cfg;
 	rss_ring_t *ring;
 	int chn;	   /* encoder group/channel index */
-	int fs_chn;	   /* framesource channel (sensor*3 + local) */
+	int fs_chn;	   /* framesource channel (sensor*RVD_FS_PER_SENSOR + local) */
 	int sensor_idx;	   /* which sensor (0, 1, 2) */
 	char cfg_sect[32]; /* config section name (e.g. "stream0", "sensor1_stream0") */
 	bool enabled;
@@ -39,6 +50,13 @@ typedef struct {
 	int64_t started_us;	    /* last rvd_stream_start, for the fallback grace */
 	bool is_jpeg;		    /* true for snapshot channel */
 	bool jpeg_idle;		    /* true = stop encoder when no consumers */
+	bool on_demand;		    /* video: encoder runs only while the ring has readers */
+	bool is_extra;		    /* [streamN], N >= 2: attached last (rvd_extra_attach) */
+	int extra_slot;		    /* is_extra: index into extra_saved[] */
+	bool no_osd;		    /* no OSD group: no overlays, privacy stops the encoder */
+	char ring_type[16];	    /* video ring name before the sensor prefix */
+	uint32_t linger_ms;	    /* on demand: keep encoding this long after the last reader */
+	_Atomic uint32_t demand_start_ms; /* on demand: encoder last started (ms, wraps) */
 	int64_t pulse_next_us;	    /* jpeg_pulse: earliest next RecvPic start */
 	uintptr_t enc_buf_addrs[8]; /* refmode: unique virAddr bases seen */
 	uint8_t enc_buf_count;	    /* refmode: number of unique buffers discovered */
@@ -59,6 +77,11 @@ typedef struct {
 	uint8_t *local_buf;
 	bool active;
 	bool shown;
+	/* Hidden because someone asked for it, as against not shown yet.
+	 * Pushing content re-shows a region that has never been shown, which
+	 * is how a region first appears; without this flag that same path
+	 * undoes an explicit hide on the next frame the producer sends. */
+	bool want_hidden;
 	int no_update_ticks;
 	int layer;
 } rvd_osd_region_t;
@@ -80,6 +103,11 @@ struct rvd_state {
 
 	/* Sensors */
 	int sensor_count;
+	/* ISP running mode last applied to every sensor (boot: day). A repeat
+	 * is answered without the SDK: a T23 dual-camera night switch blocks
+	 * this thread for tens of seconds, and ric re-asserts its mode after
+	 * every gap in rvd's answers. */
+	rss_isp_mode_t isp_mode;
 
 	/* Sensor frame rate at pipeline init — the restore target for the
 	 * transient set-sensor-fps override (0/0 = backend can't report). */
@@ -89,6 +117,16 @@ struct rvd_state {
 	/* Streams */
 	rvd_stream_t streams[RVD_MAX_STREAMS];
 	int stream_count;
+
+	/* Extra streams ([streamN], N >= 2), in config order. Each costs rmem
+	 * (framesource buffers + encoder), so they are built after every base
+	 * channel holds its buffers (rvd_extra_attach): one that doesn't fit is
+	 * dropped, never main. Attached ones sit at the tail of streams[] from
+	 * extra_base on; extra_saved[] keeps the config (with runtime changes)
+	 * of each while detached. */
+	rvd_stream_t extra_saved[RVD_MAX_EXTRA];
+	int extra_count;
+	int extra_base;
 
 	/* Deferred full pipeline reinit (T20 save bayer: the old-SDK VBM
 	 * pool does not survive a RAW flip in place; respond first, then
@@ -122,7 +160,8 @@ struct rvd_state {
 
 	/* OSD */
 	bool osd_enabled;
-	bool use_isp_osd; /* true = ISP OSD (no bind chain), false = IPU OSD */
+	bool use_isp_osd;   /* true = ISP OSD (no bind chain), false = IPU OSD */
+	int direct_sensors; /* ISP driver's direct (IVDC) sensor count, -1 = unreadable */
 	rvd_osd_region_t osd_regions[RVD_MAX_STREAMS][RVD_OSD_MAX_REGIONS];
 	int osd_region_count[RVD_MAX_STREAMS];
 	int osd_retry_counter;
@@ -150,6 +189,11 @@ struct rvd_state {
 	/* JPEG snapshots (one per video stream) */
 	int jpeg_streams[RVD_MAX_JPEG]; /* stream indices, -1 if disabled */
 	int jpeg_count;
+	/* Each snapshot slot's sensor and its index among that sensor's slots,
+	 * set for a skipped slot too: its ring is jpeg<local> behind the
+	 * sensor's prefix (s1_jpeg0, s1_jpeg1), what consumers open. */
+	int jpeg_sensor[RVD_MAX_JPEG];
+	int jpeg_local[RVD_MAX_JPEG];
 
 	volatile sig_atomic_t *running;
 
@@ -167,16 +211,39 @@ struct rvd_state {
 	bool ivs_base_move; /* true = base_move algo (vs move) */
 	bool ivs_jzdl;	    /* true = standalone JZDL inference */
 	void *jzdl_handle;  /* opaque JZDL context */
+	int jzdl_interval_ms; /* [motion] detect_interval_ms, 0 = every frame */
 	int ivs_grid_x;	    /* move detection grid columns */
 	int ivs_grid_y;	    /* move detection grid rows */
 	int ivs_roi_count;  /* total ROI count for move detection */
 	_Atomic int ivs_person_count;
 	rss_ivs_detect_result_t ivs_detections; /* latest persondet results */
+	int ivs_w, ivs_h; /* the frame detections are in; under ivs_det_lock */
 	pthread_mutex_t ivs_det_lock;		/* protects ivs_detections */
+	/* save raw on the JZDL thread's channel: that thread owns the channel's
+	 * frame depth, so it copies one frame for the requester (rvd_ivs_grab_raw) */
+	rvd_ivs_raw_t ivs_raw;
 };
 
 /* rvd_pipeline.c */
 int rvd_pipeline_init(rvd_state_t *st);
+
+/* A ring's shm name: "main", "sub", "jpeg<N>" for sensor 0, "s<i>_" + that
+ * for the others. Every producer and lookup goes through this. */
+static inline void rvd_ring_name(int sensor_idx, const char *type, char *buf, size_t len)
+{
+	if (sensor_idx == 0)
+		rss_strlcpy(buf, type, len);
+	else
+		snprintf(buf, len, "s%d_%s", sensor_idx, type);
+}
+
+/* The ring name of snapshot slot j (0 .. jpeg_count - 1) */
+static inline void rvd_jpeg_ring_name(const rvd_state_t *st, int j, char *buf, size_t len)
+{
+	char base[16];
+	snprintf(base, sizeof(base), "jpeg%d", st->jpeg_local[j]);
+	rvd_ring_name(st->jpeg_sensor[j], base, buf, len);
+}
 void rvd_pipeline_deinit(rvd_state_t *st);
 
 /* Per-stream lifecycle (hot restart) */
@@ -184,7 +251,19 @@ int rvd_stream_init(rvd_state_t *st, int idx);
 void rvd_stream_deinit(rvd_state_t *st, int idx);
 int rvd_stream_restart_vbs_fallback(rvd_state_t *st, int chn);
 int rvd_stream_start(rvd_state_t *st, int idx);
+void rvd_apply_flip(rvd_state_t *st);
 void rvd_stream_stop(rvd_state_t *st, int idx);
+
+/* Extra streams: rvd_extra_attach builds every configured extra stream not
+ * yet attached, in config order, skipping any that doesn't fit; it returns
+ * how many are attached. rvd_extra_detach takes them all down. Detach before
+ * rebuilding any base stream (rmem), attach again after. rvd_extra_index
+ * gives the streams[] index of extra_saved[slot], or -1 when detached. */
+int rvd_extra_attach(rvd_state_t *st);
+void rvd_extra_detach(rvd_state_t *st);
+int rvd_extra_index(const rvd_state_t *st, int slot);
+/* streams[] index of the main stream of a sensor (-1 if none) */
+int rvd_sensor_main(const rvd_state_t *st, int sensor_idx);
 
 /* Republish geometry and rate into the ring header; rsd's SDP reads it. */
 void rvd_stream_publish_info(rvd_state_t *st, int idx);
@@ -194,8 +273,6 @@ void rvd_frame_loop(rvd_state_t *st, volatile sig_atomic_t *running);
 void *rvd_encoder_thread(void *arg);
 
 /* rvd_osd.c */
-void rvd_osd_calc_position(int stream_w, int stream_h, int region_w, int region_h,
-			   const char *pos_str, int *out_x, int *out_y);
 rvd_osd_region_t *rvd_osd_find_region(rvd_state_t *st, int stream, const char *name);
 void rvd_osd_init_stream(rvd_state_t *st, int idx);
 void rvd_osd_deinit_stream(rvd_state_t *st, int idx);
@@ -214,5 +291,8 @@ void rvd_ivs_pause(rvd_state_t *st);
 void rvd_ivs_resume(rvd_state_t *st);
 void rvd_ivs_deinit(rvd_state_t *st);
 void *rvd_ivs_thread(void *arg);
+bool rvd_ivs_owns_fs(rvd_state_t *st, int fs_chn);
+int rvd_ivs_grab_raw(rvd_state_t *st, uint8_t *buf, size_t cap, uint32_t *size, uint32_t *w,
+		     uint32_t *h, int timeout_ms);
 
 #endif /* RVD_H */

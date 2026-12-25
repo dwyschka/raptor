@@ -1116,6 +1116,76 @@ static int handle_encoder_advanced_cmd(const char *cmd, const char *cmd_json, rv
 
 /* ── ISP commands ── */
 
+/*
+ * get-isp's knob report. A knob the ISP runs from the tuning's curve reads back
+ * RSS_ISP_AUTO: its value becomes the tuning's neutral, which is what the
+ * picture is near, and its name goes in "auto", so the reply's values stay
+ * numbers for every reader. "caps" gives each knob's range in its own units,
+ * where the HAL publishes it.
+ */
+struct isp_knob_val {
+	const char *name;
+	int *val;
+};
+
+static void isp_knobs_report(rvd_state_t *st, cJSON *r, const struct isp_knob_val *k)
+{
+	cJSON *autos = cJSON_CreateArray();
+	cJSON *caps_obj = cJSON_CreateObject();
+
+	for (; k->name; k++) {
+		rss_isp_knob_t caps;
+		bool have = st->ops->isp_get_knob_caps &&
+			    st->ops->isp_get_knob_caps(st->hal_ctx, k->name, &caps) == RSS_OK;
+		if (*k->val == RSS_ISP_AUTO) {
+			*k->val = have ? caps.neutral : 0;
+			cJSON_AddItemToArray(autos, cJSON_CreateString(k->name));
+		}
+		if (have) {
+			cJSON *c = cJSON_CreateObject();
+			cJSON_AddNumberToObject(c, "min", (double)caps.min);
+			cJSON_AddNumberToObject(c, "max", (double)caps.max);
+			cJSON_AddNumberToObject(c, "neutral", (double)caps.neutral);
+			cJSON_AddBoolToObject(c, "auto", caps.has_auto);
+			cJSON_AddBoolToObject(c, "enabled", caps.enabled);
+			cJSON_AddBoolToObject(c, "overridden", caps.overridden);
+			cJSON_AddItemToObject(caps_obj, k->name, c);
+		}
+	}
+	cJSON_AddItemToObject(r, "auto", autos);
+	cJSON_AddItemToObject(r, "caps", caps_obj);
+}
+
+/*
+ * The value of a set-<knob>: a number in the knob's own units, or the word
+ * "auto". Auto reaches the HAL only where its caps say the knob has an auto
+ * mode; a HAL that publishes no caps never sees RSS_ISP_AUTO, since its
+ * setters predate the sentinel and would take it for a number.
+ * 0 with *val set, or an error message.
+ */
+static const char *isp_knob_arg(rvd_state_t *st, const char *cmd_json, const char *knob, int *val)
+{
+	char word[8];
+	rss_isp_knob_t caps;
+
+	if (rss_json_get_int(cmd_json, "value", val) == 0) {
+		/* A number at or past INT_MIN arrives as INT_MIN, which is
+		 * RSS_ISP_AUTO: it would reach the HAL without the caps check. */
+		if (*val == RSS_ISP_AUTO)
+			return "value out of range";
+		return NULL;
+	}
+	if (rss_json_get_str(cmd_json, "value", word, sizeof(word)) != 0)
+		return "need value";
+	if (strcasecmp(word, "auto") != 0)
+		return "value must be a number or auto";
+	if (!st->ops->isp_get_knob_caps ||
+	    st->ops->isp_get_knob_caps(st->hal_ctx, knob, &caps) != RSS_OK || !caps.has_auto)
+		return "this knob has no auto mode";
+	*val = RSS_ISP_AUTO;
+	return NULL;
+}
+
 static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st, char *resp,
 			  int resp_size)
 {
@@ -1137,6 +1207,29 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 		return rss_ctrl_resp_error(resp, resp_size, "need value");                         \
 	}
 
+/* ISP_KNOB_N / ISP_KNOB: an image knob, which also takes "auto" */
+#define ISP_KNOB_N(name, knob, fn)                                                                 \
+	if (strcmp(cmd, name) == 0) {                                                              \
+		const char *err = isp_knob_arg(st, cmd_json, knob, &val);                          \
+		int ret;                                                                           \
+		if (err)                                                                           \
+			return rss_ctrl_resp_error(resp, resp_size, err);                          \
+		if (sensor_idx >= 0)                                                               \
+			ret = RSS_HAL_CALL(st->ops, fn##_n, st->hal_ctx, sensor_idx, val);         \
+		else                                                                               \
+			ret = RSS_HAL_CALL(st->ops, fn, st->hal_ctx, val);                         \
+		return fmt_hal_result(resp, resp_size, ret);                                       \
+	}
+
+#define ISP_KNOB(name, knob, fn)                                                                   \
+	if (strcmp(cmd, name) == 0) {                                                              \
+		const char *err = isp_knob_arg(st, cmd_json, knob, &val);                          \
+		if (err)                                                                           \
+			return rss_ctrl_resp_error(resp, resp_size, err);                          \
+		return fmt_hal_result(resp, resp_size,                                             \
+				      RSS_HAL_CALL(st->ops, fn, st->hal_ctx, val));                \
+	}
+
 /* ISP_SET: single-sensor only (no _n variant) */
 #define ISP_SET(name, fn)                                                                          \
 	if (strcmp(cmd, name) == 0) {                                                              \
@@ -1147,26 +1240,29 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 		return rss_ctrl_resp_error(resp, resp_size, "need value");                         \
 	}
 
-	ISP_SET_N("set-brightness", isp_set_brightness)
-	ISP_SET_N("set-contrast", isp_set_contrast)
-	ISP_SET_N("set-saturation", isp_set_saturation)
-	ISP_SET_N("set-sharpness", isp_set_sharpness)
-	ISP_SET_N("set-hue", isp_set_hue)
-	ISP_SET_N("set-sinter", isp_set_sinter_strength)
-	ISP_SET_N("set-temper", isp_set_temper_strength)
-	ISP_SET("set-dpc", isp_set_dpc_strength)
-	ISP_SET("set-drc", isp_set_drc_strength)
-	ISP_SET("set-highlight-depress", isp_set_highlight_depress)
-	ISP_SET("set-backlight-comp", isp_set_backlight_comp)
-	ISP_SET("set-defog-strength", isp_set_defog_strength)
-	ISP_SET_N("set-ae-comp", isp_set_ae_comp)
+	ISP_KNOB_N("set-brightness", "brightness", isp_set_brightness)
+	ISP_KNOB_N("set-contrast", "contrast", isp_set_contrast)
+	ISP_KNOB_N("set-saturation", "saturation", isp_set_saturation)
+	ISP_KNOB_N("set-sharpness", "sharpness", isp_set_sharpness)
+	ISP_KNOB_N("set-hue", "hue", isp_set_hue)
+	ISP_KNOB_N("set-sinter", "sinter", isp_set_sinter_strength)
+	ISP_KNOB_N("set-temper", "temper", isp_set_temper_strength)
+	ISP_KNOB("set-dpc", "dpc_strength", isp_set_dpc_strength)
+	ISP_KNOB("set-drc", "drc_strength", isp_set_drc_strength)
+	ISP_KNOB("set-highlight-depress", "highlight_depress", isp_set_highlight_depress)
+	ISP_KNOB("set-backlight-comp", "backlight_comp", isp_set_backlight_comp)
+	ISP_KNOB("set-defog-strength", "defog_strength", isp_set_defog_strength)
+	ISP_KNOB_N("set-ae-comp", "ae_comp", isp_set_ae_comp)
 	ISP_SET_N("set-max-again", isp_set_max_again)
 	ISP_SET_N("set-max-dgain", isp_set_max_dgain)
 	ISP_SET_N("set-hflip", isp_set_hflip)
 	ISP_SET_N("set-vflip", isp_set_vflip)
 	ISP_SET("set-defog", isp_set_defog)
+	ISP_SET("set-wdr", isp_wdr_enable)
 	ISP_SET_N("set-antiflicker", isp_set_antiflicker)
 
+#undef ISP_KNOB_N
+#undef ISP_KNOB
 #undef ISP_SET_N
 #undef ISP_SET
 
@@ -1177,23 +1273,35 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 		rss_json_get_str(cmd_json, "mode", mode_str, sizeof(mode_str));
 		if (mode_str[0])
 			wb.mode = wb_mode_from_str(mode_str);
-		int r_gain, b_gain;
+		int r_gain, b_gain, g_gain;
 		if (rss_json_get_int(cmd_json, "r_gain", &r_gain) == 0)
 			wb.r_gain = (uint16_t)r_gain;
 		if (rss_json_get_int(cmd_json, "b_gain", &b_gain) == 0)
 			wb.b_gain = (uint16_t)b_gain;
+		/* Manual on the T41 writes the RGB offsets, which do have a green.
+		 * An absent g_gain stays 0 and the HAL reads that as "keep the
+		 * green already set". */
+		if (rss_json_get_int(cmd_json, "g_gain", &g_gain) == 0)
+			wb.g_gain = (uint16_t)g_gain;
 		int ret = RSS_HAL_CALL(st->ops, isp_set_wb, st->hal_ctx, &wb);
 		cJSON *r = cJSON_CreateObject();
 		cJSON_AddStringToObject(r, "status", ret == 0 ? "ok" : "error");
 		cJSON_AddStringToObject(r, "mode", wb_mode_str(wb.mode));
 		cJSON_AddNumberToObject(r, "r_gain", (double)wb.r_gain);
+		cJSON_AddNumberToObject(r, "g_gain", (double)wb.g_gain);
 		cJSON_AddNumberToObject(r, "b_gain", (double)wb.b_gain);
 		return rss_ctrl_resp_json(resp, resp_size, r);
 	}
 
+	/* A HAL without white balance answers NOTSUP; reporting "ok" with zero
+	 * gains would tell a client the camera runs auto WB it can adjust. */
 	if (strcmp(cmd, "get-wb") == 0) {
 		rss_wb_config_t wb = {0};
-		RSS_HAL_CALL(st->ops, isp_get_wb, st->hal_ctx, &wb);
+		int ret = RSS_HAL_CALL(st->ops, isp_get_wb, st->hal_ctx, &wb);
+		if (ret == RSS_ERR_NOTSUP)
+			return rss_ctrl_resp_error(resp, resp_size, "not supported");
+		if (ret != 0)
+			return rss_ctrl_resp_error(resp, resp_size, "get-wb failed");
 		cJSON *r = cJSON_CreateObject();
 		cJSON_AddStringToObject(r, "status", "ok");
 		cJSON_AddStringToObject(r, "mode", wb_mode_str(wb.mode));
@@ -1203,9 +1311,47 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 		return rss_ctrl_resp_json(resp, resp_size, r);
 	}
 
+	/* The RGB coefficients are a different control from the AWB gains
+	 * get-wb reports, on a different scale, so they get their own verb
+	 * rather than being folded into that answer. */
+	if (strcmp(cmd, "get-rgb-coefft") == 0) {
+		uint16_t rg = 0, gg = 0, bg = 0;
+		int ret = RSS_HAL_CALL(st->ops, isp_get_awb_rgb_coefft, st->hal_ctx, &rg, &gg, &bg);
+		if (ret != 0)
+			return rss_ctrl_resp_error(resp, resp_size, "not supported");
+		cJSON *r = cJSON_CreateObject();
+		cJSON_AddStringToObject(r, "status", "ok");
+		cJSON_AddNumberToObject(r, "r_coefft", (double)rg);
+		cJSON_AddNumberToObject(r, "g_coefft", (double)gg);
+		cJSON_AddNumberToObject(r, "b_coefft", (double)bg);
+		return rss_ctrl_resp_json(resp, resp_size, r);
+	}
+
+	if (strcmp(cmd, "set-rgb-coefft") == 0) {
+		uint16_t rg = 0, gg = 0, bg = 0;
+		if (RSS_HAL_CALL(st->ops, isp_get_awb_rgb_coefft, st->hal_ctx, &rg, &gg, &bg) != 0)
+			return rss_ctrl_resp_error(resp, resp_size, "not supported");
+		int v;
+		if (rss_json_get_int(cmd_json, "r_coefft", &v) == 0)
+			rg = (uint16_t)v;
+		if (rss_json_get_int(cmd_json, "g_coefft", &v) == 0)
+			gg = (uint16_t)v;
+		if (rss_json_get_int(cmd_json, "b_coefft", &v) == 0)
+			bg = (uint16_t)v;
+		int ret = RSS_HAL_CALL(st->ops, isp_set_awb_rgb_coefft, st->hal_ctx, rg, gg, bg);
+		if (ret != 0)
+			return rss_ctrl_resp_error(resp, resp_size, "failed");
+		cJSON *r = cJSON_CreateObject();
+		cJSON_AddStringToObject(r, "status", "ok");
+		cJSON_AddNumberToObject(r, "r_coefft", (double)rg);
+		cJSON_AddNumberToObject(r, "g_coefft", (double)gg);
+		cJSON_AddNumberToObject(r, "b_coefft", (double)bg);
+		return rss_ctrl_resp_json(resp, resp_size, r);
+	}
+
 	if (strcmp(cmd, "get-isp") == 0) {
-		uint8_t bri = 0, con = 0, sat = 0, shp = 0, hue = 0, sin = 0, tem = 0;
-		uint8_t dpc = 0, drc = 0, hld = 0, blc = 0, dfg = 0;
+		int bri = 0, con = 0, sat = 0, shp = 0, hue = 0, sin = 0, tem = 0;
+		int dpc = 0, drc = 0, hld = 0, blc = 0, dfg = 0;
 		int hf = 0, vf = 0, ae = 0;
 		uint32_t again = 0, dgain = 0;
 		RSS_HAL_CALL(st->ops, isp_get_brightness, st->hal_ctx, &bri);
@@ -1224,10 +1370,29 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 		RSS_HAL_CALL(st->ops, isp_get_highlight_depress, st->hal_ctx, &hld);
 		RSS_HAL_CALL(st->ops, isp_get_backlight_comp, st->hal_ctx, &blc);
 		RSS_HAL_CALL(st->ops, isp_get_defog_strength, st->hal_ctx, &dfg);
+		int wdr = -1;
+		RSS_HAL_CALL(st->ops, isp_wdr_get_enable, st->hal_ctx, &wdr);
 		rss_wb_config_t wb = {0};
 		RSS_HAL_CALL(st->ops, isp_get_wb, st->hal_ctx, &wb);
 		cJSON *r = cJSON_CreateObject();
 		cJSON_AddStringToObject(r, "status", "ok");
+		isp_knobs_report(st, r,
+				 (struct isp_knob_val[]){
+					 {"brightness", &bri},
+					 {"contrast", &con},
+					 {"saturation", &sat},
+					 {"sharpness", &shp},
+					 {"hue", &hue},
+					 {"sinter", &sin},
+					 {"temper", &tem},
+					 {"ae_comp", &ae},
+					 {"dpc_strength", &dpc},
+					 {"drc_strength", &drc},
+					 {"highlight_depress", &hld},
+					 {"backlight_comp", &blc},
+					 {"defog_strength", &dfg},
+					 {NULL, NULL},
+				 });
 		cJSON_AddNumberToObject(r, "brightness", (double)bri);
 		cJSON_AddNumberToObject(r, "contrast", (double)con);
 		cJSON_AddNumberToObject(r, "saturation", (double)sat);
@@ -1245,9 +1410,10 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 		cJSON_AddNumberToObject(r, "highlight_depress", (double)hld);
 		cJSON_AddNumberToObject(r, "backlight_comp", (double)blc);
 		cJSON_AddNumberToObject(r, "defog_strength", (double)dfg);
+		if (wdr >= 0)
+			cJSON_AddNumberToObject(r, "wdr", (double)wdr);
 		cJSON_AddStringToObject(r, "wb_mode", wb.mode == RSS_WB_MANUAL ? "manual" : "auto");
 		cJSON_AddNumberToObject(r, "wb_r", (double)wb.r_gain);
-		cJSON_AddNumberToObject(r, "wb_g", (double)wb.g_gain);
 		cJSON_AddNumberToObject(r, "wb_b", (double)wb.b_gain);
 		return rss_ctrl_resp_json(resp, resp_size, r);
 	}
@@ -1269,8 +1435,25 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 	if (strcmp(cmd, "set-running-mode") == 0) {
 		char mode_str[8];
 		if (rss_json_get_str(cmd_json, "value", mode_str, sizeof(mode_str)) == 0) {
-			int mode = (strcmp(mode_str, "night") == 0) ? 1 : 0;
-			RSS_HAL_CALL(st->ops, isp_set_running_mode, st->hal_ctx, mode);
+			rss_isp_mode_t mode =
+				(strcmp(mode_str, "night") == 0) ? RSS_ISP_NIGHT : RSS_ISP_DAY;
+			int ret = RSS_OK;
+			/* Every sensor, through the per-sensor call: a T23 multi-camera
+			 * build must use its MultiCamera API for sensor 0 as well */
+			if (mode == st->isp_mode) {
+				/* already applied */
+			} else if (st->sensor_count > 1 && st->ops->isp_set_running_mode_n) {
+				ret = RSS_OK;
+				for (int s = 0; s < st->sensor_count && ret == RSS_OK; s++)
+					ret = RSS_HAL_CALL(st->ops, isp_set_running_mode_n,
+							   st->hal_ctx, s, mode);
+			} else {
+				ret = RSS_HAL_CALL(st->ops, isp_set_running_mode, st->hal_ctx,
+						   mode);
+			}
+			if (ret != RSS_OK)
+				return fmt_hal_result(resp, resp_size, ret);
+			st->isp_mode = mode;
 			cJSON *r = cJSON_CreateObject();
 			cJSON_AddStringToObject(r, "status", "ok");
 			cJSON_AddStringToObject(r, "mode", mode ? "night" : "day");
@@ -1306,13 +1489,19 @@ static int handle_ivs_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 			return rss_ctrl_resp_error(resp, resp_size, "ivs not active");
 		}
 		rss_ivs_detect_result_t snap;
+		int ivs_w, ivs_h;
 		pthread_mutex_lock(&st->ivs_det_lock);
 		snap = st->ivs_detections;
+		ivs_w = st->ivs_w;
+		ivs_h = st->ivs_h;
 		pthread_mutex_unlock(&st->ivs_det_lock);
 
 		cJSON *r = cJSON_CreateObject();
 		cJSON_AddStringToObject(r, "status", "ok");
 		cJSON_AddNumberToObject(r, "count", (double)snap.count);
+		cJSON_AddNumberToObject(r, "width", (double)ivs_w);
+		cJSON_AddNumberToObject(r, "height", (double)ivs_h);
+		cJSON_AddNumberToObject(r, "timestamp", (double)snap.timestamp);
 		cJSON *arr = cJSON_AddArrayToObject(r, "detections");
 		for (int i = 0; i < snap.count; i++) {
 			rss_ivs_detection_t *d = &snap.detections[i];
@@ -1415,8 +1604,76 @@ static int find_jpeg_for_video_ctrl(rvd_state_t *st, int video_idx)
  * Returns 0 on success, or positive response length on failure
  * (error already written to resp).
  */
+static int do_stream_restart_core(rvd_state_t *st, int chn, char *resp, int resp_size,
+				  bool recreate_fs);
+
+/* A base stream rebuilt while extra streams hold rmem might not get its
+ * buffers back: step every extra aside first and attach them again after
+ * (one may then not fit, which only costs that one). */
+static bool extras_step_aside(rvd_state_t *st)
+{
+	if (st->stream_count == st->extra_base)
+		return false;
+	rvd_extra_detach(st);
+	return true;
+}
+
+/*
+ * Rebuild extra stream `chn` as `want` (its config with a change applied):
+ * every extra comes down, the change goes into its saved copy, and all
+ * attach again. If it no longer fits, the old config goes back and they
+ * attach once more. Callers find the stream again through its saved
+ * copy (extra_saved[slot]): its streams[] index may differ afterwards if
+ * an extra before it dropped out. Returns 0, or the response length of
+ * the error written (-1 with no response buffer).
+ */
+static int extra_rebuild(rvd_state_t *st, int chn, const rvd_stream_t *want, char *resp,
+			 int resp_size)
+{
+	int slot = st->streams[chn].extra_slot;
+	rvd_stream_t *x = &st->extra_saved[slot];
+	rss_video_config_t old_enc;
+	rss_fs_config_t old_fs;
+
+	rvd_extra_detach(st);
+	old_enc = x->enc_cfg;
+	old_fs = x->fs_cfg;
+	x->enc_cfg = want->enc_cfg;
+	x->fs_cfg = want->fs_cfg;
+	rvd_extra_attach(st);
+	if (rvd_extra_index(st, slot) >= 0)
+		return 0;
+
+	rvd_extra_detach(st);
+	x->enc_cfg = old_enc;
+	x->fs_cfg = old_fs;
+	rvd_extra_attach(st);
+	bool back = rvd_extra_index(st, slot) >= 0;
+	RSS_WARN("extra [%s]: new settings don't fit; %s", x->cfg_sect,
+		 back ? "kept the old ones" : "and the old ones no longer do: now off");
+	if (!resp)
+		return -1;
+	return rss_ctrl_resp_error(resp, resp_size,
+				   back ? "doesn't fit, kept old settings"
+					: "doesn't fit, stream now off");
+}
+
 static int do_stream_restart_ex(rvd_state_t *st, int chn, char *resp, int resp_size,
 				bool recreate_fs)
+{
+	if (st->streams[chn].is_extra) {
+		rvd_stream_t want = st->streams[chn];
+		return extra_rebuild(st, chn, &want, resp, resp_size);
+	}
+	bool extras_off = extras_step_aside(st);
+	int ret = do_stream_restart_core(st, chn, resp, resp_size, recreate_fs);
+	if (extras_off)
+		rvd_extra_attach(st);
+	return ret;
+}
+
+static int do_stream_restart_core(rvd_state_t *st, int chn, char *resp, int resp_size,
+				  bool recreate_fs)
 {
 	int jpeg = find_jpeg_for_video_ctrl(st, chn);
 	bool has_ivs = (st->streams[chn].fs_chn == st->ivs_fs_chn && atomic_load(&st->ivs_active));
@@ -1614,6 +1871,37 @@ static int bayer_move(const char *src, const char *dst)
 }
 #endif
 
+/* Resize an extra stream: rebuild it at the new size; if that doesn't fit,
+ * go back to the old size (and say so). Never larger than its sensor's
+ * main: the scaler only shrinks. */
+static int extra_set_resolution(rvd_state_t *st, int chn, int w, int h, char *resp, int resp_size)
+{
+	int m = rvd_sensor_main(st, st->streams[chn].sensor_idx);
+	if (m < 0)
+		return rss_ctrl_resp_error(resp, resp_size, "no main stream for this sensor");
+	const rss_fs_config_t *mfs = &st->streams[m].fs_cfg;
+	if (w > (int)mfs->width || h > (int)mfs->height)
+		return rss_ctrl_resp_error(resp, resp_size, "can't be larger than main");
+
+	rvd_stream_t want = st->streams[chn];
+	int slot = want.extra_slot;
+	want.enc_cfg.width = w;
+	want.enc_cfg.height = h;
+	want.fs_cfg.width = w;
+	want.fs_cfg.height = h;
+	want.fs_cfg.scaler.enable = (w != (int)mfs->width || h != (int)mfs->height);
+	want.fs_cfg.scaler.out_width = w;
+	want.fs_cfg.scaler.out_height = h;
+	RSS_INFO("set-resolution: [%s] (channel %d) → %dx%d", want.cfg_sect, chn, w, h);
+
+	int vret = extra_rebuild(st, chn, &want, resp, resp_size);
+	if (vret != 0)
+		return vret;
+	rss_config_set_int(st->cfg, st->extra_saved[slot].cfg_sect, "width", w);
+	rss_config_set_int(st->cfg, st->extra_saved[slot].cfg_sect, "height", h);
+	return rss_ctrl_resp_ok(resp, resp_size);
+}
+
 static int validate_video_channel(rvd_state_t *st, const char *cmd_json, int *out_chn, char *resp,
 				  int resp_size)
 {
@@ -1621,6 +1909,57 @@ static int validate_video_channel(rvd_state_t *st, const char *cmd_json, int *ou
 	    *out_chn >= st->stream_count || st->streams[*out_chn].is_jpeg)
 		return rss_ctrl_resp_error(resp, resp_size, "need valid video channel");
 	return 0;
+}
+
+/* Write an NV12 frame to file (via file.tmp) and answer the save command. */
+static int rvd_ctrl_save_raw_reply(const char *file, const void *data, uint32_t size, uint32_t w,
+				   uint32_t h, char *resp, int resp_size)
+{
+	char tmp[272];
+	snprintf(tmp, sizeof(tmp), "%s.tmp", file);
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	ssize_t wr = -1;
+	if (fd >= 0) {
+		wr = write(fd, data, size);
+		close(fd);
+	}
+	if (fd < 0 || wr != (ssize_t)size || rename(tmp, file) != 0) {
+		unlink(tmp);
+		return rss_ctrl_resp_error(resp, resp_size, strerror(errno));
+	}
+
+	RSS_INFO("save: %s (%u bytes, raw %ux%u)", file, size, w, h);
+	cJSON *r = cJSON_CreateObject();
+	if (!r)
+		return rss_ctrl_resp_error(resp, resp_size, "out of memory");
+	cJSON_AddStringToObject(r, "status", "ok");
+	cJSON_AddStringToObject(r, "file", file);
+	cJSON_AddStringToObject(r, "format", "raw");
+	cJSON_AddStringToObject(r, "pixfmt", "nv12");
+	cJSON_AddNumberToObject(r, "width", w);
+	cJSON_AddNumberToObject(r, "height", h);
+	cJSON_AddNumberToObject(r, "bytes", (double)size);
+	return rss_ctrl_resp_json(resp, resp_size, r);
+}
+
+/* save raw on the channel the JZDL thread reads: it owns that channel's frame
+ * depth, so the frame comes from it (rvd_ivs_grab_raw) instead of a second
+ * SetFrameDepth/GetFrame user, which crashes the SDK. */
+static int rvd_ctrl_save_raw_ivs(rvd_state_t *st, int ch, const char *file, char *resp,
+				 int resp_size)
+{
+	size_t cap = (size_t)st->streams[ch].enc_cfg.width * st->streams[ch].enc_cfg.height * 3 / 2;
+	uint8_t *buf = malloc(cap);
+	if (!buf)
+		return rss_ctrl_resp_error(resp, resp_size, "out of memory");
+	uint32_t size = 0, w = 0, h = 0;
+	if (rvd_ivs_grab_raw(st, buf, cap, &size, &w, &h, 2000) != 0 || size == 0) {
+		free(buf);
+		return rss_ctrl_resp_error(resp, resp_size, "raw frame grab failed");
+	}
+	int ret = rvd_ctrl_save_raw_reply(file, buf, size, w, h, resp, resp_size);
+	free(buf);
+	return ret;
 }
 
 static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st, char *resp,
@@ -1716,6 +2055,19 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 			return rss_ctrl_resp_ok(resp, resp_size); /* already set */
 		}
 
+		if (st->streams[chn].is_extra) {
+			/* extra_rebuild restores the old codec itself on failure */
+			rvd_stream_t want = st->streams[chn];
+			int slot = want.extra_slot;
+			want.enc_cfg.codec = codec;
+			RSS_INFO("set-codec: [%s] (channel %d) → %s", want.cfg_sect, chn, val);
+			vret = extra_rebuild(st, chn, &want, resp, resp_size);
+			if (vret > 0)
+				return vret;
+			rss_config_set_str(st->cfg, st->extra_saved[slot].cfg_sect, "codec", val);
+			return rss_ctrl_resp_ok(resp, resp_size);
+		}
+
 		/* Save old codec, update, restart, restore on failure */
 		rss_codec_t old_codec = st->streams[chn].enc_cfg.codec;
 		st->streams[chn].enc_cfg.codec = codec;
@@ -1751,6 +2103,10 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 			return rss_ctrl_resp_ok(resp, resp_size);
 		}
 
+		if (st->streams[chn].is_extra)
+			return extra_set_resolution(st, chn, w, h, resp, resp_size);
+		bool extras_off = extras_step_aside(st);
+
 		/* Save old config for rollback */
 		int old_enc_w = st->streams[chn].enc_cfg.width;
 		int old_enc_h = st->streams[chn].enc_cfg.height;
@@ -1762,6 +2118,20 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 		int jpeg = find_jpeg_for_video_ctrl(st, chn);
 		bool has_ivs =
 			(st->streams[chn].fs_chn == st->ivs_fs_chn && atomic_load(&st->ivs_active));
+
+		/*
+		 * A vendor IVS algorithm cannot be recreated and keeps the frame
+		 * size it was created with: fed larger frames it overruns its
+		 * buffers. Keyed on the object, not ivs_active, which a failed
+		 * start leaves set and stream-stop clears while the object stays.
+		 */
+		bool vendor_ivs = st->streams[chn].fs_chn == st->ivs_fs_chn &&
+				  (st->ivs_algo_handle || st->jzdl_handle);
+		if (vendor_ivs)
+			return rss_ctrl_resp_error(
+				resp, resp_size,
+				"motion detection uses this stream: turn motion off "
+				"or restart rvd to change its resolution");
 
 		/* Stop first, then mutate config */
 		if (has_ivs)
@@ -1813,6 +2183,8 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 			} else if (has_ivs) {
 				atomic_store(&st->ivs_active, false);
 			}
+			if (extras_off)
+				rvd_extra_attach(st);
 			return rss_ctrl_resp_error(resp, resp_size, "init failed");
 		}
 		if (jpeg >= 0) {
@@ -1829,6 +2201,8 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 			rvd_stream_start(st, jpeg);
 		if (has_ivs)
 			ivs_thread_start(st);
+		if (extras_off)
+			rvd_extra_attach(st);
 
 		/* Persist config only after successful restart */
 		rss_config_set_int(st->cfg, st->streams[chn].cfg_sect, "width", w);
@@ -1998,6 +2372,8 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 			if (jpeg_ch < 0 || jpeg_ch >= st->stream_count)
 				return rss_ctrl_resp_error(resp, resp_size, "bad video channel");
 			int fs_chn = st->streams[jpeg_ch].fs_chn;
+			if (rvd_ivs_owns_fs(st, fs_chn))
+				return rvd_ctrl_save_raw_ivs(st, jpeg_ch, file, resp, resp_size);
 			int ret = RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, fs_chn, 1);
 			if (ret == RSS_ERR_NOTSUP)
 				return rss_ctrl_resp_error(resp, resp_size,
@@ -2016,41 +2392,24 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 							   "raw frame grab failed");
 			}
 
-			char tmp[272];
-			snprintf(tmp, sizeof(tmp), "%s.tmp", file);
-			int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-			ssize_t wr = -1;
-			if (fd >= 0) {
-				wr = write(fd, info.virt_addr, info.size);
-				close(fd);
-			}
+			int rc = rvd_ctrl_save_raw_reply(file, info.virt_addr, info.size,
+							 info.width, info.height, resp, resp_size);
 			RSS_HAL_CALL(st->ops, fs_release_frame, st->hal_ctx, fs_chn, frame);
 			RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, fs_chn, 0);
-			if (fd < 0 || wr != (ssize_t)info.size || rename(tmp, file) != 0) {
-				unlink(tmp);
-				return rss_ctrl_resp_error(resp, resp_size, strerror(errno));
-			}
-
-			RSS_INFO("save: %s (%u bytes, raw %ux%u)", file, info.size, info.width,
-				 info.height);
-			cJSON *r = cJSON_CreateObject();
-			if (!r)
-				return rss_ctrl_resp_error(resp, resp_size, "out of memory");
-			cJSON_AddStringToObject(r, "status", "ok");
-			cJSON_AddStringToObject(r, "file", file);
-			cJSON_AddStringToObject(r, "format", "raw");
-			cJSON_AddStringToObject(r, "pixfmt", "nv12");
-			cJSON_AddNumberToObject(r, "width", info.width);
-			cJSON_AddNumberToObject(r, "height", info.height);
-			cJSON_AddNumberToObject(r, "bytes", (double)info.size);
-			return rss_ctrl_resp_json(resp, resp_size, r);
+			return rc;
 		}
 
 		if (jpeg_ch < 0 || jpeg_ch >= RVD_MAX_JPEG)
 			return rss_ctrl_resp_error(resp, resp_size, "bad jpeg channel");
+		/* A skipped snapshot (disabled, or an IVDC main that has none)
+		 * keeps its index with no stream behind it */
+		int jstream = jpeg_ch < st->jpeg_count ? st->jpeg_streams[jpeg_ch] : -1;
+		if (jstream < 0)
+			return rss_ctrl_resp_error(resp, resp_size,
+						   "no snapshot on this jpeg channel");
 
 		char ring_name[24];
-		snprintf(ring_name, sizeof(ring_name), "jpeg%d", jpeg_ch);
+		rvd_jpeg_ring_name(st, jpeg_ch, ring_name, sizeof(ring_name));
 		rss_ring_t *ring = rss_ring_open(ring_name);
 		if (!ring)
 			return rss_ctrl_resp_error(resp, resp_size,
@@ -2059,10 +2418,14 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 		 * encoder on reader_count, exactly as for rhd. Skip history --
 		 * small jpeg rings recycle their data region ahead of the slot
 		 * ring, so only a frame written after attach is trustworthy
-		 * (and it still gets the SOI/EOI check below). */
+		 * (and it still gets the SOI/EOI check below). write_seq is
+		 * the newest frame already published, which on an on-demand
+		 * channel is the last one before it stopped, however long
+		 * ago: start one past it. */
 		rss_ring_acquire(ring);
 		uint64_t read_seq =
-			atomic_load(&((rss_ring_header_t *)rss_ring_get_header(ring))->write_seq);
+			atomic_load(&((rss_ring_header_t *)rss_ring_get_header(ring))->write_seq) +
+			1;
 
 		uint32_t buf_size = rss_ring_max_frame_size(ring);
 		uint8_t *buf = malloc(buf_size);
@@ -2147,7 +2510,9 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 			return rss_ctrl_resp_ok(resp, resp_size);
 		}
 
-		/* Fallback: channel recreate (new SDK) */
+		/* Fallback: channel recreate (new SDK). JPEG channels are base
+		 * channels: extras give way while it gets its buffers back. */
+		bool extras_off = extras_step_aside(st);
 		rvd_stream_stop(st, chn);
 		rvd_stream_deinit(st, chn);
 
@@ -2159,9 +2524,13 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 			st->streams[chn].enc_cfg.init_qp = old_qp;
 			if (rvd_stream_init(st, chn) == RSS_OK)
 				rvd_stream_start(st, chn);
+			if (extras_off)
+				rvd_extra_attach(st);
 			return rss_ctrl_resp_error(resp, resp_size, "init failed");
 		}
 		rvd_stream_start(st, chn);
+		if (extras_off)
+			rvd_extra_attach(st);
 
 		rss_config_set_int(st->cfg, st->streams[chn].cfg_sect, "jpeg_quality", quality);
 		RSS_INFO("set-jpeg-quality: chn %d quality %d → %d (recreate)", chn, old_qp,
@@ -2185,7 +2554,7 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 			pthread_mutex_unlock(&st->osd_lock);
 			return rss_ctrl_resp_error(resp, resp_size, "region not active");
 		}
-		if (st->use_isp_osd && st->streams[stream].fs_chn % 3 == 0) {
+		if (st->use_isp_osd && st->streams[stream].fs_chn % RVD_FS_PER_SENSOR == 0) {
 			int sensor = st->streams[stream].sensor_idx;
 			RSS_HAL_CALL(st->ops, isp_osd_show_region, st->hal_ctx, sensor,
 				     reg->hal_handle, show);
@@ -2195,6 +2564,13 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 				     show, reg->layer + 1);
 		}
 		reg->shown = !!show;
+		/* Remember that this was asked for: the OSD check re-shows a
+		 * region that is not shown whenever its producer pushes a
+		 * frame, which would otherwise undo this on the next update. A
+		 * text element survived only because rod stops rendering it
+		 * when hidden, so nothing arrived to trigger the re-show; an
+		 * image kept its content and came straight back. */
+		reg->want_hidden = !show;
 		pthread_mutex_unlock(&st->osd_lock);
 
 		RSS_DEBUG("osd-show: stream %d %s %s", stream, region, show ? "on" : "off");
@@ -2238,9 +2614,9 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 			.bitmap_data = reg->local_buf,
 			.bitmap_fmt = RSS_PIXFMT_BGRA,
 		};
-		if (st->use_isp_osd && st->streams[stream].fs_chn % 3 == 0) {
+		if (st->use_isp_osd && st->streams[stream].fs_chn % RVD_FS_PER_SENSOR == 0) {
 			int sensor = st->streams[stream].sensor_idx;
-			int chx = st->streams[stream].fs_chn % 3;
+			int chx = st->streams[stream].fs_chn % RVD_FS_PER_SENSOR;
 			RSS_HAL_CALL(st->ops, isp_osd_set_region_attr, st->hal_ctx, sensor,
 				     reg->hal_handle, chx, &attr);
 		} else {
@@ -2267,6 +2643,10 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 		}
 
 		RSS_INFO("osd-restart: stopping all streams (pool_kb=%d)", pool_kb);
+
+		/* Extra streams come down first and are attached again once the
+		 * base streams are back (rmem order, as at startup). */
+		bool extras_off = extras_step_aside(st);
 
 		/* Count video streams (non-JPEG) */
 		int video_count = 0;
@@ -2349,6 +2729,8 @@ static int handle_pipeline_cmd(const char *cmd, const char *cmd_json, rvd_state_
 		/* IVS start + thread relaunch (after streams — SDK requires FS streaming) */
 		if (has_ivs)
 			ivs_thread_start(st);
+		if (extras_off)
+			rvd_extra_attach(st);
 
 		RSS_INFO("osd-restart: complete");
 		return rss_ctrl_resp_ok(resp, resp_size);
@@ -2463,6 +2845,21 @@ static int handle_config_cmd(const char *cmd, const char *cmd_json, rvd_state_t 
 						(double)st->streams[i].enc_cfg.gop_length);
 			cJSON_AddNumberToObject(item, "fps",
 						(double)st->streams[i].enc_cfg.fps_num);
+			if (!st->streams[i].is_jpeg && st->streams[i].ring_type[0]) {
+				/* Lets a consumer find a stream by its ring, which
+				 * stays put when an extra stream before it drops out
+				 * and its index moves. */
+				char ring[32];
+				if (st->streams[i].sensor_idx == 0)
+					rss_strlcpy(ring, st->streams[i].ring_type, sizeof(ring));
+				else
+					snprintf(ring, sizeof(ring), "s%d_%s",
+						 st->streams[i].sensor_idx,
+						 st->streams[i].ring_type);
+				cJSON_AddStringToObject(item, "ring", ring);
+				cJSON_AddStringToObject(item, "section", st->streams[i].cfg_sect);
+				cJSON_AddBoolToObject(item, "on_demand", st->streams[i].on_demand);
+			}
 			cJSON_AddItemToArray(arr, item);
 		}
 		return rss_ctrl_resp_json(resp, resp_size, r);

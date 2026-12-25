@@ -85,6 +85,16 @@ int main(int argc, char **argv)
 	if (srv.session_timeout < 10)
 		srv.session_timeout = 10;
 	srv.tcp_sndbuf = rss_config_get_int(dctx.cfg, "rtsp", "tcp_sndbuf", 64 * 1024);
+	srv.send_timeout = rss_config_get_int(dctx.cfg, "rtsp", "send_timeout", 10);
+	if (srv.send_timeout < 1)
+		srv.send_timeout = 1;
+	if (srv.send_timeout > 300)
+		srv.send_timeout = 300;
+	srv.preauth_timeout = rss_config_get_int(dctx.cfg, "rtsp", "preauth_timeout", 10);
+	if (srv.preauth_timeout < 1)
+		srv.preauth_timeout = 1;
+	if (srv.preauth_timeout > 300)
+		srv.preauth_timeout = 300;
 	srv.rtcp_sr = rss_config_get_bool(dctx.cfg, "rtsp", "rtcp_sr", true);
 	srv.idr_on_join = rss_config_get_bool(dctx.cfg, "rtsp", "idr_on_join", true);
 	srv.jpeg_enabled = rss_config_get_bool(dctx.cfg, "rtsp", "jpeg", false);
@@ -176,10 +186,13 @@ int main(int argc, char **argv)
 			RSS_INFO("RTSPS enabled (cert=%s, port=%d, ciphers=%s)", tls_cert, srv.port,
 				 pref);
 		} else {
-			RSS_WARN("TLS enabled but cert/key not usable (cert=%s, key=%s), "
-				 "falling back to plain RTSP on port 554",
-				 tls_cert, tls_key);
-			srv.port = 554;
+			/* Serving plaintext on a port the operator meant for RTSPS
+			 * would expose the Digest handshake and the video. */
+			RSS_FATAL("tls = true but cert/key not usable (cert=%s, key=%s); "
+				  "refusing to serve RTSP in the clear",
+				  tls_cert, tls_key);
+			ret = 1;
+			goto early_exit;
 		}
 	}
 #endif
@@ -198,14 +211,26 @@ int main(int argc, char **argv)
 
 	RSS_INFO("rsd shutting down");
 
+	goto cleanup;
+
+early_exit:
+	/* nothing was initialised past the config: no server to deinit */
+	if (srv.auth)
+		Compy_Auth_free(srv.auth);
+	pthread_mutex_destroy(&srv.clients_lock);
+	rss_config_free(dctx.cfg);
+	rss_daemon_cleanup("rsd");
+	return ret;
+
 cleanup:
+	/* Clients first: closing a TLS client uses the context it was made with */
+	rsd_server_deinit(&srv);
 #ifdef COMPY_HAS_TLS
 	if (srv.tls_ctx)
 		Compy_TlsContext_free(srv.tls_ctx);
 #endif
 	if (srv.auth)
 		Compy_Auth_free(srv.auth);
-	rsd_server_deinit(&srv);
 	pthread_mutex_destroy(&srv.clients_lock);
 	rss_config_free(dctx.cfg);
 

@@ -19,7 +19,7 @@
 #endif
 
 #ifdef RAPTOR_AAC
-#include <aacdec.h>
+#include <faad3.h>
 #endif
 
 #ifdef RAPTOR_OPUS
@@ -92,7 +92,6 @@ static enum play_fmt detect_format(const char *path, const uint8_t *hdr, size_t 
 	return FMT_PCM;
 }
 
-#if defined(RAPTOR_MP3) || defined(RAPTOR_AAC) || defined(RAPTOR_OPUS)
 /* Linear interpolation resampler (matches prudynt's resampleLinear) */
 static int resample_linear(const int16_t *in, int in_samples, int in_rate, int16_t *out,
 			   int out_max, int out_rate)
@@ -121,6 +120,19 @@ static int resample_linear(const int16_t *in, int in_samples, int in_rate, int16
 		out[i] = (int16_t)val;
 	}
 	return out_samples;
+}
+
+/* rad plays the speaker ring as-is at its AO rate (it ignores the ring's
+ * rate field), so everything published must already be at that rate. */
+static int rac_ao_rate(void)
+{
+	char resp[1024];
+	int rate = 0;
+
+	if (rss_ctrl_cmd(RSS_RUN_DIR "/rad.sock", "status", resp, sizeof(resp), 500) > 0 &&
+	    rss_json_get_int(resp, "ao_sample_rate", &rate) == 0 && rate >= 8000 && rate <= 96000)
+		return rate;
+	return RAC_AO_RATE_DEFAULT;
 }
 
 /* Resample (if needed), chunk into 20ms frames, publish to ring.
@@ -152,7 +164,6 @@ static int publish_pcm(rss_ring_t *ring, rac_pacer_t *pacer, const int16_t *pcm,
 	}
 	return count;
 }
-#endif
 
 /* Ask RAD to drain the hardware pipeline: it consumes the ring tail and
  * blocks until the last sample has played (IMP_AO_FlushChnBuf), which is
@@ -191,8 +202,13 @@ int cmd_play(const char *src, int sample_rate)
 	enum play_fmt fmt = detect_format(is_stdin ? NULL : src, peek, peek_len);
 
 	const char *fmt_str[] = {"pcm", "mp3", "aac", "opus"};
-	fprintf(stderr, "rac: playing %s (%s), %d Hz\n", is_stdin ? "<stdin>" : src, fmt_str[fmt],
-		sample_rate);
+	int ao_rate = rac_ao_rate();
+	if (fmt == FMT_PCM)
+		fprintf(stderr, "rac: playing %s (pcm), %d Hz -> speaker %d Hz\n",
+			is_stdin ? "<stdin>" : src, sample_rate, ao_rate);
+	else
+		fprintf(stderr, "rac: playing %s (%s) -> speaker %d Hz\n",
+			is_stdin ? "<stdin>" : src, fmt_str[fmt], ao_rate);
 
 	/* For a regular file we can rewind and let the decoder slurp the
 	 * whole thing. For stdin/pipe we can't — those paths read
@@ -215,7 +231,7 @@ int cmd_play(const char *src, int sample_rate)
 			fclose(in);
 		return 1;
 	}
-	rss_ring_set_stream_info(ring, 0x11, 0, 0, 0, sample_rate, 1, 0, 0);
+	rss_ring_set_stream_info(ring, 0x11, 0, 0, 0, ao_rate, 1, 0, 0);
 
 	/* Wait for AO thread to attach — prevents beginning cutoff */
 	for (int i = 0; i < 40 && g_running; i++) {
@@ -227,32 +243,38 @@ int cmd_play(const char *src, int sample_rate)
 	int ret = 0;
 	uint64_t total_samples = 0;
 	rac_pacer_t pacer;
-	pacer_init(&pacer, sample_rate);
+	pacer_init(&pacer, ao_rate);
 
 	if (fmt == FMT_PCM) {
-		/* Raw PCM16 LE — passthrough */
-		int frame_bytes = (sample_rate / 50) * 2;
-		uint8_t *buf = malloc(frame_bytes);
+		/* Raw PCM16 LE at sample_rate (-r), 20 ms at a time, resampled
+		 * to the speaker rate. The peeked bytes (stdin, which can't
+		 * rewind) lead the first chunk; an odd byte waits for its pair. */
+		size_t cap = (size_t)(sample_rate / 50) * 2;
+		if (cap < sizeof(peek))
+			cap = sizeof(peek);
+		int16_t *buf = malloc(cap);
 		if (!buf) {
 			ret = 1;
 			goto done;
 		}
-		/* Emit the peeked bytes first (for stdin, where we can't
-		 * rewind). Then stream the rest. */
+		uint8_t *bytes = (uint8_t *)buf;
+		size_t have = 0;
 		if (!can_rewind && peek_len > 0) {
-			rss_ring_publish(ring, peek, (uint32_t)peek_len, rss_timestamp_us(), 0, 0,
-					 RSS_SRC_SEQ_NONE);
-			total_samples += peek_len / 2;
-			pacer_advance(&pacer, (int)(peek_len / 2));
+			memcpy(bytes, peek, peek_len);
+			have = peek_len;
 		}
 		while (g_running) {
-			size_t n = fread(buf, 1, frame_bytes, in);
+			size_t n = fread(bytes + have, 1, cap - have, in);
+			have += n;
+			size_t use = have & ~(size_t)1;
+			if (use > 0) {
+				total_samples += (uint64_t)publish_pcm(
+					ring, &pacer, buf, (int)(use / 2), sample_rate, ao_rate);
+				memmove(bytes, bytes + use, have - use);
+				have -= use;
+			}
 			if (n == 0)
 				break;
-			rss_ring_publish(ring, buf, (uint32_t)n, rss_timestamp_us(), 0, 0,
-					 RSS_SRC_SEQ_NONE);
-			total_samples += n / 2;
-			pacer_advance(&pacer, (int)(n / 2));
 		}
 		free(buf);
 	}
@@ -350,8 +372,8 @@ int cmd_play(const char *src, int sample_rate)
 				for (int i = 0; i < samples; i++)
 					pcm_buf[i] = (pcm_buf[i * 2] + pcm_buf[i * 2 + 1]) / 2;
 			}
-			total_samples += publish_pcm(ring, &pacer, pcm_buf, samples, info.samprate,
-						     sample_rate);
+			total_samples +=
+				publish_pcm(ring, &pacer, pcm_buf, samples, info.samprate, ao_rate);
 		}
 		free(buf);
 		MP3FreeDecoder(mp3);
@@ -361,84 +383,104 @@ int cmd_play(const char *src, int sample_rate)
 	else if (fmt == FMT_AAC) {
 		/*
 		 * Streaming ADTS-AAC decoder (same pattern as MP3 above).
-		 * Max ADTS frame ~8 KB (2048 samples * 2 ch); 16 KB buffer
-		 * gives plenty of headroom.
+		 * An ADTS frame is at most 8191 bytes; 16 KB holds a whole
+		 * one plus the refill threshold. libfaad decodes one frame
+		 * per call, resyncs itself (reporting the skipped bytes) and
+		 * says NEED_MORE_DATA rather than guessing at a short frame.
 		 */
-		enum { AAC_BUF = 16 * 1024, AAC_REFILL_THRESH = 4 * 1024 };
-		HAACDecoder aac = AACInitDecoder();
-		if (!aac) {
-			fprintf(stderr, "rac: AACInitDecoder failed\n");
+		enum { AAC_BUF = 16 * 1024, AAC_REFILL_THRESH = 8 * 1024 };
+		faad_config cfg;
+		faad_decoder *aac = NULL;
+		faad_status st = faad_config_init(&cfg, (uint32_t)sizeof(cfg));
+		if (st == FAAD_OK) {
+			cfg.stream_format = FAAD_STREAM_ADTS;
+			cfg.output_format = FAAD_OUTPUT_16BIT;
+			cfg.downmix_mode = FAAD_DOWNMIX_MONO;
+			st = faad_decoder_open(&cfg, NULL, 0, &aac);
+		}
+		faad_stream_info info = {.struct_size = sizeof(info)};
+		if (st == FAAD_OK)
+			st = faad_decoder_get_info(aac, &info);
+		if (st != FAAD_OK) {
+			fprintf(stderr, "rac: AAC decoder init failed: %s\n", faad_strerror(st));
+			faad_decoder_close(&aac);
 			ret = 1;
 			goto done;
 		}
+		/* Lifetime PCM bound, implicit SBR/PS included. */
+		uint32_t pcm_cap = info.max_output_bytes;
 		uint8_t *buf = malloc(AAC_BUF);
-		if (!buf) {
-			AACFreeDecoder(aac);
+		int16_t *pcm_buf = malloc(pcm_cap);
+		if (!buf || !pcm_buf) {
+			free(buf);
+			free(pcm_buf);
+			faad_decoder_close(&aac);
 			ret = 1;
 			goto done;
 		}
 
-		int bytes_left = 0;
+		uint32_t bytes_left = 0;
 		if (peek_len > 0 && !can_rewind) {
 			memcpy(buf, peek, peek_len);
-			bytes_left = (int)peek_len;
+			bytes_left = (uint32_t)peek_len;
 		}
-		size_t n = fread(buf + bytes_left, 1, (size_t)(AAC_BUF - bytes_left), in);
-		bytes_left += (int)n;
-
-		int16_t pcm_buf[4096]; /* max AAC frame: 2048 samples * 2 ch */
 		bool eof = false;
+		int out_rate = 0;
 
-		while (g_running && bytes_left > 0) {
+		while (g_running) {
 			if (!eof && bytes_left < AAC_REFILL_THRESH) {
-				n = fread(buf + bytes_left, 1, (size_t)(AAC_BUF - bytes_left), in);
+				size_t n = fread(buf + bytes_left, 1, AAC_BUF - bytes_left, in);
 				if (n == 0)
 					eof = true;
-				bytes_left += (int)n;
+				bytes_left += (uint32_t)n;
 			}
+			if (bytes_left == 0)
+				break;
 
-			int offset = AACFindSyncWord(buf, bytes_left);
-			if (offset < 0) {
+			uint32_t used = 0, written = 0, flags = 0;
+			st = faad_decode_frame(aac, buf, bytes_left, &used, pcm_buf, pcm_cap,
+					       &written, &flags);
+			if (st == FAAD_ERR_NEED_MORE_DATA) {
 				if (eof)
 					break;
-				bytes_left = 0;
-				continue;
-			}
-			if (offset > 0) {
-				memmove(buf, buf + offset, (size_t)(bytes_left - offset));
-				bytes_left -= offset;
-			}
-
-			unsigned char *read_ptr = buf;
-			int err = AACDecode(aac, &read_ptr, &bytes_left, pcm_buf);
-			if (err) {
-				/* Helix AAC returns -1 on underflow — treat any
-				 * error as "skip sync byte and retry" to stay
-				 * conservative; refill will bring more data. */
-				if (bytes_left > 1) {
-					memmove(buf, buf + 1, (size_t)(bytes_left - 1));
+				if (bytes_left == AAC_BUF) {
+					/* No valid frame outgrows the buffer. */
+					memmove(buf, buf + 1, bytes_left - 1);
 					bytes_left--;
-				} else {
-					bytes_left = 0;
+					continue;
 				}
+				size_t n = fread(buf + bytes_left, 1, AAC_BUF - bytes_left, in);
+				if (n == 0)
+					eof = true;
+				bytes_left += (uint32_t)n;
 				continue;
 			}
-			if (bytes_left > 0 && read_ptr != buf)
-				memmove(buf, read_ptr, (size_t)bytes_left);
+			/* Sync loss and rejected frames report the bytes to
+			 * skip; anything that consumed nothing skips one so
+			 * the loop always advances. */
+			if (st != FAAD_OK && used == 0)
+				used = 1;
+			if (used > bytes_left)
+				used = bytes_left;
+			memmove(buf, buf + used, bytes_left - used);
+			bytes_left -= used;
+			if (st != FAAD_OK || written == 0)
+				continue;
 
-			AACFrameInfo info;
-			AACGetLastFrameInfo(aac, &info);
-
-			int samples = info.outputSamps / info.nChans;
-			if (info.nChans == 2) {
-				for (int i = 0; i < samples; i++)
-					pcm_buf[i] = (pcm_buf[i * 2] + pcm_buf[i * 2 + 1]) / 2;
+			if ((flags & FAAD_FRAME_FORMAT_CHANGED) || out_rate == 0) {
+				faad_stream_info fi = {.struct_size = sizeof(fi)};
+				if (faad_decoder_get_info(aac, &fi) == FAAD_OK)
+					out_rate = (int)fi.sample_rate;
 			}
-			total_samples += publish_pcm(ring, &pacer, pcm_buf, samples,
-						     info.sampRateOut, sample_rate);
+			if (out_rate <= 0)
+				continue;
+			int samples = (int)(written / sizeof(int16_t)); /* mono downmix */
+			total_samples +=
+				publish_pcm(ring, &pacer, pcm_buf, samples, out_rate, ao_rate);
 		}
 		free(buf);
-		AACFreeDecoder(aac);
+		free(pcm_buf);
+		faad_decoder_close(&aac);
 	}
 #endif
 #ifdef RAPTOR_OPUS
@@ -546,7 +588,7 @@ int cmd_play(const char *src, int sample_rate)
 								total_samples += publish_pcm(
 									ring, &pacer, pcm_buf,
 									decoded, opus_rate,
-									sample_rate);
+									ao_rate);
 						}
 						pkt += pkt_len;
 						pkt_len = 0;
@@ -561,7 +603,7 @@ int cmd_play(const char *src, int sample_rate)
 					if (decoded > 0)
 						total_samples +=
 							publish_pcm(ring, &pacer, pcm_buf, decoded,
-								    opus_rate, sample_rate);
+								    opus_rate, ao_rate);
 				}
 			}
 
@@ -584,7 +626,7 @@ done:
 	rss_ring_destroy(ring);
 	if (!is_stdin)
 		fclose(in);
-	double duration = (double)total_samples / sample_rate;
+	double duration = (double)total_samples / ao_rate;
 	fprintf(stderr, "rac: played %.1fs, %llu samples\n", duration,
 		(unsigned long long)total_samples);
 	return ret;
@@ -618,7 +660,8 @@ int cmd_beep(int freq_hz, int duration_ms, int sample_rate)
 		fprintf(stderr, "rac: failed to create speaker ring\n");
 		return 1;
 	}
-	rss_ring_set_stream_info(ring, 0x11, 0, 0, 0, sample_rate, 1, 0, 0);
+	int ao_rate = rac_ao_rate();
+	rss_ring_set_stream_info(ring, 0x11, 0, 0, 0, ao_rate, 1, 0, 0);
 	for (int i = 0; i < 40 && g_running; i++) {
 		if (rss_ring_reader_count(ring) > 0)
 			break;
@@ -633,7 +676,7 @@ int cmd_beep(int freq_hz, int duration_ms, int sample_rate)
 		ramp = total / 4;
 
 	rac_pacer_t pacer;
-	pacer_init(&pacer, sample_rate);
+	pacer_init(&pacer, ao_rate);
 
 	int chunk = sample_rate / 50; /* 20ms */
 	int16_t *buf = malloc((size_t)chunk * sizeof(int16_t));
@@ -658,17 +701,14 @@ int cmd_beep(int freq_hz, int duration_ms, int sample_rate)
 			buf[i] = (int16_t)(32767.0 * amp * sin(phase));
 			phase += step;
 		}
-		rss_ring_publish(ring, (const uint8_t *)buf, (uint32_t)(n * 2), rss_timestamp_us(),
-				 0, 0, RSS_SRC_SEQ_NONE);
-		total_samples += (uint64_t)n;
+		total_samples += (uint64_t)publish_pcm(ring, &pacer, buf, n, sample_rate, ao_rate);
 		done_samples += n;
-		pacer_advance(&pacer, n);
 	}
 	free(buf);
 
 	rad_drain_or_sleep();
 	rss_ring_destroy(ring);
-	fprintf(stderr, "rac: beeped %.1fs, %llu samples\n", (double)total_samples / sample_rate,
+	fprintf(stderr, "rac: beeped %.1fs, %llu samples\n", (double)total_samples / ao_rate,
 		(unsigned long long)total_samples);
 	return 0;
 }

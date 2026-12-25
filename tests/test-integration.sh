@@ -186,6 +186,8 @@ sei_timecode = true
 sign = true
 sign_key = __LOG_DIR__/sign.key
 
+[telematics]
+gps_replay = __LOG_DIR__/drive.nmea
 [ring]
 refmode = true
 
@@ -195,6 +197,22 @@ CONF
 
 sed -i "s|__LOG_DIR__|$LOG_DIR|g" "$LOG_DIR/test.conf"
 mkdir -p "$LOG_DIR/rec"
+
+# A minute of driving for rtd to replay: RMC + GGA per second, valid
+# checksums, moving north-east at a steady 36 km/h.
+python3 - "$LOG_DIR/drive.nmea" <<'NMEA_EOF'
+import sys
+from functools import reduce
+def s(body):
+    return "$%s*%02X\n" % (body, reduce(lambda a, c: a ^ ord(c), body, 0))
+with open(sys.argv[1], "w") as f:
+    for i in range(60):
+        t = "1200%02d.000" % i
+        lat = "3403.%04d" % (1000 + i * 3)
+        lon = "11814.%04d" % (6000 - i * 3)
+        f.write(s("GNGGA,%s,%s,N,%s,W,1,09,0.9,80.0,M,-33.0,M,," % (t, lat, lon)))
+        f.write(s("GNRMC,%s,A,%s,N,%s,W,19.44,45.0,181126,,,A" % (t, lat, lon)))
+NMEA_EOF
 
 CONFIG="$LOG_DIR/test.conf"
 
@@ -217,7 +235,7 @@ rm -f /var/run/rss/*.pid /var/run/rss/*.sock 2>/dev/null
 rm -f /dev/shm/rss_ring_* /dev/shm/rss_osd_* 2>/dev/null
 
 # Kill any lingering daemons from previous runs
-for d in rvd rsd rhd rod ric rmr rwd; do
+for d in rvd rsd rhd rod ric rtd rmr rwd; do
     pkill -f "asan-out/$d" 2>/dev/null || true
 done
 sleep 0.5
@@ -238,7 +256,7 @@ fi
 echo "=== Backend selection tests ==="
 if "$OUT/rvd" -c "$V4L2_CONFIG" -f -d > "$LOG_DIR/rvd-v4l2-disabled.log" 2>&1; then
     fail "disabled V4L2 backend is rejected" "rvd unexpectedly exited successfully"
-elif grep -q "V4L2/OpenIMP backend requested but Raptor was built without V4L2_OPENIMP=1" \
+elif grep -q "video_backend 'v4l2' is not in this build" \
         "$LOG_DIR/rvd-v4l2-disabled.log"; then
     pass "disabled V4L2 backend is rejected with an explicit message"
 else
@@ -265,6 +283,180 @@ fi
 kill "$IMP_PID" 2>/dev/null || true
 wait "$IMP_PID" 2>/dev/null || true
 
+# ── ISP direct mode (IVDC) ──
+# On T32/T33 the ISP driver's direct_mode parameter decides whether the
+# main channel goes straight to the encoder, and libimp does not survive a
+# disagreement: an IVDC encoder over a memory-mode ISP never gets a frame,
+# and the reverse rebooted a T32LQ. So where the HAL can read the driver,
+# the driver wins over the config's ivdc, loudly when the config said
+# otherwise. Where it cannot (other SoCs), the config is trusted as before.
+echo "=== ISP direct mode (IVDC) ==="
+# direct_run <label> <"[section] line", stream0 line, or -> <osd: on|off|on-no-isp> [env...]
+direct_run() {
+    dr_label="$1"
+    dr_line="$2"
+    dr_osd="$3"
+    shift 3
+    DR_LOG="$LOG_DIR/rvd-direct-$dr_label.log"
+    dr_conf="$LOG_DIR/direct-$dr_label.conf"
+    cp "$CONFIG" "$dr_conf"
+    dr_sect=stream0
+    case "$dr_line" in
+    \[*\]\ *)
+        dr_sect="${dr_line%%]*}"
+        dr_sect="${dr_sect#[}"
+        dr_line="${dr_line#*] }"
+        ;;
+    esac
+    [ "$dr_line" != "-" ] && sed -i "/^\[$dr_sect\]/a $dr_line" "$dr_conf"
+    case "$dr_osd" in
+    on) sed -i '/^\[osd\]/,/^$/ s/^enabled = false/enabled = true/' "$dr_conf" ;;
+    on-no-isp) sed -i '/^\[osd\]/,/^$/ s/^enabled = false/enabled = true\nisp_osd = false/' "$dr_conf" ;;
+    esac
+    env RSS_MOCK_TRACE_ENC=1 "$@" "$OUT/rvd" -c "$dr_conf" -f -d > "$DR_LOG" 2>&1 &
+    dr_pid=$!
+    for i in $(seq 1 30); do
+        grep -q "pipeline ready:" "$DR_LOG" 2>/dev/null && break
+        kill -0 "$dr_pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill "$dr_pid" 2>/dev/null || true
+    wait "$dr_pid" 2>/dev/null || true
+}
+direct_expect() {
+    if grep -q -- "$2" "$DR_LOG" 2>/dev/null; then
+        pass "$1"
+    else
+        fail "$1" "expected '$2' in $DR_LOG"
+    fi
+}
+direct_absent() {
+    if grep -q -- "$2" "$DR_LOG" 2>/dev/null; then
+        fail "$1" "unexpected '$2' in $DR_LOG"
+    else
+        pass "$1"
+    fi
+}
+
+direct_run driver-direct - on RSS_MOCK_DIRECT_SENSORS=1 RSS_MOCK_ISP_OSD=1
+direct_expect "direct driver: the main stream encodes IVDC" "enc chn 0 video 1920x1080 ivdc=1"
+direct_expect "direct driver: the sub stream stays in memory" "enc chn 1 video 640x360 ivdc=0"
+direct_expect "direct driver: the main snapshot joins the IVDC group" "jpeg 1920x1080 ivdc=1"
+direct_expect "direct driver: the mains take the ISP OSD" "using hybrid OSD"
+direct_absent "direct driver with no ivdc key is not a disagreement" "WARN.*ivdc"
+
+# In direct mode the sub's encoder queues behind the IVDC main and hands
+# its buffers back late: with two the ISP dropped a third of the sub's
+# frames on a T32LQ (19 of 29 fps), with three it kept them all.
+direct_expect "direct driver: the sub framesource gets a third buffer" "fs chn 1: 640x360 .* nr_vbs=3"
+direct_expect "direct driver: the IVDC main keeps two buffers" "fs chn 0: 1920x1080 .* nr_vbs=2"
+direct_run driver-direct-sub-vbs "[stream1] nr_vbs = 2" off RSS_MOCK_DIRECT_SENSORS=1 RSS_MOCK_ISP_OSD=1
+direct_expect "direct driver: a configured sub nr_vbs is trusted" "fs chn 1: 640x360 .* nr_vbs=2"
+
+direct_run driver-memory "ivdc = true" off RSS_MOCK_DIRECT_SENSORS=0
+direct_expect "memory-mode driver: ivdc = true is overruled" "enc chn 0 video 1920x1080 ivdc=0"
+direct_expect "memory-mode driver: the overrule is a warning naming the driver" "WARN.*ivdc.*direct_mode=0"
+direct_expect "memory-mode driver: the main snapshot is a plain channel" "jpeg 1920x1080 ivdc=0"
+direct_expect "memory-mode driver: the sub keeps two buffers" "fs chn 1: 640x360 .* nr_vbs=2"
+
+direct_run driver-direct-cfg-off "ivdc = false" off RSS_MOCK_DIRECT_SENSORS=1 RSS_MOCK_ISP_OSD=1
+direct_expect "direct driver: ivdc = false is overruled" "enc chn 0 video 1920x1080 ivdc=1"
+direct_expect "direct driver: the overrule is a warning naming the driver" "WARN.*ivdc.*direct_mode=1"
+
+direct_run driver-direct-ipu-osd - on-no-isp RSS_MOCK_DIRECT_SENSORS=1 RSS_MOCK_ISP_OSD=1
+direct_expect "direct driver: isp_osd = false is overruled" "using hybrid OSD"
+direct_expect "direct driver: the OSD overrule is a warning" "WARN.*isp_osd"
+
+direct_run driver-unreadable "ivdc = true" off RSS_MOCK_DIRECT_SENSORS=error
+direct_expect "unreadable parameter: the configured ivdc is trusted" "enc chn 0 video 1920x1080 ivdc=1"
+direct_expect "unreadable parameter: the failure is a warning" "WARN.*ISP direct mode unreadable"
+
+direct_run driver-direct-no-isp-osd - on RSS_MOCK_DIRECT_SENSORS=1
+direct_expect "direct driver, no ISP OSD: the missing main OSD is a warning" "WARN.*no IPU OSD and this platform has no ISP OSD"
+direct_absent "direct driver, no ISP OSD: the mains are not handed to it" "using hybrid OSD"
+
+direct_run driver-unknown "ivdc = true" off
+direct_expect "unreadable driver: the configured ivdc is trusted" "enc chn 0 video 1920x1080 ivdc=1"
+direct_absent "unreadable driver: nothing is claimed about the driver" "WARN.*direct[ _]mode"
+direct_absent "unreadable driver: the IVDC main keeps no snapshot, as before" "jpeg 1920x1080"
+
+# An IVDC main chosen by the config (T23/T41, where the driver cannot be
+# read) has no IPU OSD either: on a T41 the IPU regions on it panicked the
+# kernel as soon as rod drew. It takes the ISP OSD like a driver-chosen one.
+direct_run config-ivdc-osd "ivdc = true" on RSS_MOCK_ISP_OSD=1
+direct_expect "configured IVDC main: the mains take the ISP OSD" "using hybrid OSD"
+direct_run config-ivdc-ipu-osd "ivdc = true" on-no-isp RSS_MOCK_ISP_OSD=1
+direct_expect "configured IVDC main: isp_osd = false is overruled" "using hybrid OSD"
+direct_expect "configured IVDC main: the OSD overrule is a warning" "WARN.*isp_osd"
+direct_run config-ivdc-no-isp-osd "ivdc = true" on
+direct_expect "configured IVDC main, no ISP OSD: the missing main OSD is a warning" "WARN.*no IPU OSD and this platform has no ISP OSD"
+direct_run no-ivdc-osd - on RSS_MOCK_ISP_OSD=1
+direct_absent "no IVDC main: the IPU OSD stays" "using hybrid OSD"
+
+# ── Snapshots on a second sensor ──
+# A sensor's snapshot rings are jpeg0/jpeg1 behind its prefix (s1_jpeg0,
+# s1_jpeg1: 27-multi-sensor.md, and the names rhd opens). Shaped like a T23
+# dual (Jooan W8U): both mains IVDC by config, so their snapshots are
+# skipped, channels 0 and 2 have none, and each sensor's sub snapshot is
+# its jpeg1.
+echo "=== Second-sensor snapshots ==="
+DUAL_CONF="$LOG_DIR/dual.conf"
+sed 's/^\[sensor\]$/[sensor0]/' "$CONFIG" > "$DUAL_CONF"
+sed -i '/^\[stream0\]/a ivdc = true' "$DUAL_CONF"
+printf '\n[sensor1]\nname = gc2053\ni2c_addr = 0x37\n\n[sensor1_stream0]\nivdc = true\n' >> "$DUAL_CONF"
+DUAL_LOG="$LOG_DIR/rvd-dual.log"
+"$OUT/rvd" -c "$DUAL_CONF" -f -d > "$DUAL_LOG" 2>&1 &
+dual_pid=$!
+for i in $(seq 1 30); do
+    grep -q "pipeline ready:" "$DUAL_LOG" 2>/dev/null && break
+    kill -0 "$dual_pid" 2>/dev/null || break
+    sleep 0.1
+done
+for name in jpeg1 s1_jpeg1; do
+    if timeout 5 "$OUT/ringdump" "$name" > /dev/null 2>&1; then
+        pass "dual sensor: snapshot ring $name exists under its documented name"
+    else
+        fail "dual sensor: snapshot ring $name exists under its documented name" "$(ls /dev/shm | grep jpeg | tr '\n' ' ')"
+    fi
+done
+for ch in 1 3; do
+    rm -f "$LOG_DIR/dual-jpeg$ch.jpg"
+    out=$("$OUT/raptorctl" rvd save jpeg "$LOG_DIR/dual-jpeg$ch.jpg" "$ch" 2>&1) || true
+    magic=$(head -c 2 "$LOG_DIR/dual-jpeg$ch.jpg" 2>/dev/null | od -An -tx1 | tr -d ' ')
+    if echo "$out" | grep -q '"ok"' && [ "$magic" = "ffd8" ]; then
+        pass "dual sensor: save jpeg $ch writes a JPEG"
+    else
+        fail "dual sensor: save jpeg $ch writes a JPEG" "$out"
+    fi
+done
+for ch in 0 2; do
+    out=$("$OUT/raptorctl" rvd save jpeg "$LOG_DIR/dual-none$ch.jpg" "$ch" 2>&1) || true
+    if echo "$out" | grep -q "no snapshot on this jpeg channel"; then
+        pass "dual sensor: save jpeg $ch says the channel has no snapshot"
+    else
+        fail "dual sensor: save jpeg $ch says the channel has no snapshot" "$out"
+    fi
+done
+# rhd opens the documented names: slot 3 is s1_jpeg1
+"$OUT/rhd" -c "$DUAL_CONF" -f -d > "$LOG_DIR/rhd-dual.log" 2>&1 &
+dual_rhd=$!
+for i in $(seq 1 30); do
+    curl -s -o /dev/null --max-time 1 "http://127.0.0.1:18080/" 2>/dev/null && break
+    sleep 0.1
+done
+for slot in 1 3; do
+    magic=$(curl -s --max-time 5 "http://127.0.0.1:18080/snap.jpg?stream=$slot" | head -c 2 | od -An -tx1 | tr -d ' ')
+    if [ "$magic" = "ffd8" ]; then
+        pass "dual sensor: rhd serves snapshot slot $slot"
+    else
+        fail "dual sensor: rhd serves snapshot slot $slot" "got '$magic'"
+    fi
+done
+kill "$dual_rhd" 2>/dev/null || true
+wait "$dual_rhd" 2>/dev/null || true
+kill "$dual_pid" 2>/dev/null || true
+wait "$dual_pid" 2>/dev/null || true
+
 echo "=== Starting daemons ==="
 
 start_daemon() {
@@ -290,12 +482,15 @@ start_daemon() {
 start_daemon rvd "$OUT/rvd" -c "$CONFIG" -f -d
 start_daemon rhd "$OUT/rhd" -c "$CONFIG" -f -d
 start_daemon rsd "$OUT/rsd" -c "$CONFIG" -f -d
+RSD_PID=${DAEMON_PIDS##* }
 start_daemon rsr "$OUT/rsr" -c "$CONFIG" -f -d
 
 # Optional daemons (may exit immediately if disabled in config — that's OK)
 start_daemon rod "$OUT/rod" -c "$CONFIG" -f -d
 start_daemon ric "$OUT/ric" -c "$CONFIG" -f -d
+start_daemon rtd "$OUT/rtd" -c "$CONFIG" -f -d
 start_daemon rmr "$OUT/rmr" -c "$CONFIG" -f -d
+RMR_PID=${DAEMON_PIDS##* }
 
 # Let daemons settle
 sleep 2
@@ -366,6 +561,19 @@ check_contains "get-wb" "mode" "$OUT/raptorctl" rvd get-wb
 check_contains "get-exposure" "total_gain" "$OUT/raptorctl" rvd get-exposure
 check_contains "get-exposure validity" "valid_mask" "$OUT/raptorctl" rvd get-exposure
 check_contains "set-brightness" "ok" "$OUT/raptorctl" rvd set-brightness 200
+# raptorctl sends a knob value that is not a number as a word, for rvd to
+# take ("auto") or refuse: through strtol a typo arrived as 0, a valid value
+check_contains "set-contrast with a word is refused" "value must be a number or auto" \
+    "$OUT/raptorctl" rvd set-contrast bright
+check_contains "set-brightness auto refused with no caps" "no auto mode" \
+    "$OUT/raptorctl" rvd set-brightness auto
+check_contains "set-ae-comp takes a negative number" "ok" "$OUT/raptorctl" rvd set-ae-comp -5
+check_contains "get-isp reports caps" '"caps"' "$OUT/raptorctl" rvd get-isp
+check_contains "set-brightness at INT_MIN is not auto" "value out of range" \
+    "$OUT/raptorctl" rvd set-brightness -99999999999
+# an [image] knob the config leaves out is listed with the value rvd starts it at
+check_contains "rvd lists an unset [image] knob" '"sharpness":"128"' \
+    "$OUT/raptorctl" -j '{"daemon":"rvd","cmd":"config-get-section","section":"image"}'
 
 # Config
 check_contains "config-show" "config" "$OUT/raptorctl" rvd config
@@ -444,6 +652,38 @@ if timeout 2 curl -s -o /dev/null "http://127.0.0.1:18080/audio" 2>/dev/null; re
 else
     fail "audio stream starts" "exit $ret"
 fi
+
+# ── Bytes after a stream request ──
+# /mjpeg and /audio keep the connection for the stream. The request stayed in
+# the receive buffer, so any further byte from the client ran it again:
+# the live send queue was re-initialised and a second send thread started
+# over the first, ending in a use-after-free or a main loop stuck joining.
+# What a streaming client sends is not a request and must change nothing.
+for stream_path in /mjpeg /audio; do
+    python3 - "$stream_path" <<'RESEND_EOF'
+import socket, sys, time
+s = socket.create_connection(("127.0.0.1", 18080), timeout=5)
+s.sendall(f"GET {sys.argv[1]} HTTP/1.0\r\n\r\n".encode())
+s.recv(4096)
+for chunk in (b"X", b"Y", b"\r\n\r\n", b"Z" * 9000):
+    try:
+        s.sendall(chunk)
+    except OSError:
+        break
+    time.sleep(0.2)
+time.sleep(0.5)
+s.close()
+RESEND_EOF
+    sleep 1
+    code=$(curl -s -m 5 -o /dev/null -w "%{http_code}" "http://127.0.0.1:18080/snap" 2>/dev/null) || true
+    clients=$(timeout 5 "$OUT/raptorctl" rhd clients 2>&1) || true
+    if [ "$code" = "200" ] && echo "$clients" | grep -q '"ok"' &&
+        ! grep -q "AddressSanitizer" "$LOG_DIR/rhd.log" 2>/dev/null; then
+        pass "bytes after GET $stream_path change nothing (rhd serves on, no sanitizer report)"
+    else
+        fail "bytes after GET $stream_path" "snap=$code clients=$(echo "$clients" | head -c 80) asan=$(grep -c AddressSanitizer "$LOG_DIR/rhd.log" 2>/dev/null)"
+    fi
+done
 
 # 404
 check_http "GET /invalid" "http://127.0.0.1:18080/nonexistent" "404"
@@ -774,6 +1014,83 @@ else
     fail "session after refused re-SETUP" "$(echo "$RESETUP_OUT" | grep ALIVE=)"
 fi
 
+# ── PLAY with a URI too long for RTP-Info ──
+# RTP-Info repeats the request URI once per track in a 512-byte buffer. A
+# PLAY whose URI did not fit, sent with video and audio set up, wrote the
+# client's bytes past it on the stack: before authentication when no RTSP
+# credentials are set. It must be refused 414 with the session intact, and
+# the refusal logged.
+LONGURI_WARNS_BEFORE=$(grep -c "PLAY refused" "$LOG_DIR/rsd.log" 2>/dev/null || true)
+LONGURI_OUT=$(python3 - <<'LONGURI_EOF'
+import socket
+
+def req(sock, buf, method, url, cseq, extra=""):
+    sock.sendall(f"{method} {url} RTSP/1.0\r\nCSeq: {cseq}\r\n{extra}\r\n".encode())
+    try:
+        while b"\r\n\r\n" not in buf[0]:
+            d = sock.recv(4096)
+            if not d:
+                return "closed"
+            buf[0] += d
+    except OSError:
+        return "closed"
+    head, _, rest = buf[0].partition(b"\r\n\r\n")
+    headers = head.decode(errors="replace")
+    clen = 0
+    for line in headers.split("\r\n"):
+        if line.lower().startswith("content-length:"):
+            clen = int(line.split(":", 1)[1])
+    while len(rest) < clen:
+        rest += sock.recv(4096)
+    buf[0] = rest[clen:]
+    return headers
+
+def code(r):
+    parts = r.split("\r\n")[0].split(" ")
+    return parts[1] if len(parts) > 1 else r[:20]
+
+s = socket.create_connection(("127.0.0.1", 15554), timeout=5)
+buf = [b""]
+base = "rtsp://127.0.0.1:15554/stream0"
+req(s, buf, "DESCRIBE", base, 1, "Accept: application/sdp\r\n")
+r1 = req(s, buf, "SETUP", base + "/video", 2, "Transport: RTP/AVP;unicast;client_port=45410-45411\r\n")
+sid = ""
+for line in r1.split("\r\n"):
+    if line.lower().startswith("session:"):
+        sid = line.split(":", 1)[1].split(";")[0].strip()
+sess = f"Session: {sid}\r\n"
+r2 = req(s, buf, "SETUP", base + "/audio", 3, "Transport: RTP/AVP;unicast;client_port=45412-45413\r\n" + sess)
+r3 = req(s, buf, "PLAY", base + "/" + "A" * 560, 4, sess)
+r4 = req(s, buf, "PLAY", base, 5, sess + "Range: npt=0.000-\r\n")
+req(s, buf, "TEARDOWN", base, 6, sess)
+s.close()
+print("AUDIO=" + code(r2))
+print("LONG=" + code(r3))
+print("NORMAL=" + code(r4))
+print("RTPINFO=" + ("both" if "/video;" in r4 and "/audio;" in r4 else "missing"))
+LONGURI_EOF
+)
+if echo "$LONGURI_OUT" | grep -q "AUDIO=200"; then
+    if echo "$LONGURI_OUT" | grep -q "LONG=414"; then
+        pass "PLAY with a URI too long for RTP-Info is refused (414)"
+    else
+        fail "PLAY with a URI too long for RTP-Info" "expected 414: $(echo "$LONGURI_OUT" | grep LONG=)"
+    fi
+    if echo "$LONGURI_OUT" | grep -q "NORMAL=200" && echo "$LONGURI_OUT" | grep -q "RTPINFO=both"; then
+        pass "session plays normally after the refused PLAY, RTP-Info for both tracks"
+    else
+        fail "session after the refused PLAY" "$(echo "$LONGURI_OUT" | tr '\n' ' ')"
+    fi
+    LONGURI_WARNS=$(grep -c "PLAY refused" "$LOG_DIR/rsd.log" 2>/dev/null || true)
+    if [ $((LONGURI_WARNS - LONGURI_WARNS_BEFORE)) -eq 1 ]; then
+        pass "the refused PLAY is warned once"
+    else
+        fail "the refused PLAY is warned once" "$((LONGURI_WARNS - LONGURI_WARNS_BEFORE)) warnings"
+    fi
+else
+    fail "long-URI PLAY leg" "audio SETUP did not succeed: $(echo "$LONGURI_OUT" | tr '\n' ' ')"
+fi
+
 echo ""
 echo "=== Multi-client stress test ==="
 
@@ -1026,6 +1343,22 @@ fi
 check_contains "rmr sign-status" "fingerprint" "$OUT/raptorctl" rmr sign-status
 check_contains "rmr export-pubkey" "pubkey" "$OUT/raptorctl" rmr export-pubkey
 
+echo ""
+echo "=== Telematics ==="
+check_contains "rtd replays a GPS fix" '"fix":true' "$OUT/raptorctl" rtd status
+check_contains "rmr attached the telematics ring" '"gps":true' "$OUT/raptorctl" rmr status
+check_contains "rtd set-speed-unit mph" "ok" "$OUT/raptorctl" rtd set-speed-unit mph
+check_contains "rtd rejects an unknown speed unit" "error" "$OUT/raptorctl" rtd set-speed-unit knots
+"$OUT/raptorctl" rtd set-speed-unit kmh > /dev/null 2>&1
+check_contains "rtd set-impact-g 0.5" "ok" "$OUT/raptorctl" rtd set-impact-g 0.5
+check_contains "rtd rejects an impact threshold past 16 g" "error" "$OUT/raptorctl" rtd set-impact-g 40
+check_contains "rtd event" "ok" "$OUT/raptorctl" rtd event
+"$OUT/raptorctl" rtd set-impact-g 1.5 > /dev/null 2>&1
+check_contains "rmr pause" "ok" "$OUT/raptorctl" rmr pause
+check_contains "rmr paused" '"recording":false' "$OUT/raptorctl" rmr status
+check_contains "rmr resume" "ok" "$OUT/raptorctl" rmr resume
+check_contains "rmr resumed" '"recording":true' "$OUT/raptorctl" rmr status
+
 # ── Wall-clock-aligned rotation ──
 # Segments run at 10s granularity for the suite. Other legs bounce the
 # pipeline (producer restart, rmr disable), and a segment opened on
@@ -1083,6 +1416,97 @@ if [ -n "$REC_FILE" ] && [ -x "$OUT/rverify" ]; then
     fi
 else
     skip "signed recording verification" "no recording or rverify missing"
+fi
+
+# This run's segments carry rtd's replayed track: indexed GPS records
+# that keep the signature chain intact. A doctored index (the one part
+# rmr writes after signing) must fail verification. The largest segment
+# is a full one; the newest can be a second long when the disable above
+# lands just after a rotation.
+GPS_FILE=$(find "$LOG_DIR/rec" -name '*.mp4' -not -path '*/timelapse/*' \
+    -newer "$LOG_DIR/.suite-start" -printf '%s %p\n' | sort -n | tail -1 | cut -d' ' -f2-)
+if [ -n "$GPS_FILE" ] && [ -x "$OUT/rverify" ]; then
+    GPS_RC=0
+    "$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$GPS_FILE" > "$LOG_DIR/rverify-gps.log" 2>&1 ||
+        GPS_RC=$?
+    GPS_N=$(sed -n 's/^gps records: \([0-9]*\).*/\1/p' "$LOG_DIR/rverify-gps.log")
+    if [ "$GPS_RC" = 0 ] && [ "${GPS_N:-0}" -ge 3 ]; then
+        pass "recording carries $GPS_N signed GPS records"
+    else
+        fail "recording carries signed GPS records" "rc=$GPS_RC records=${GPS_N:-none}"
+    fi
+    if command -v exiftool > /dev/null 2>&1; then
+        EXIF_N=$(exiftool -ee -n -GPSLatitude "$GPS_FILE" 2>/dev/null | grep -c 'GPS Latitude' || true)
+        if [ "$EXIF_N" -ge 3 ] && [ "$EXIF_N" = "${GPS_N:-0}" ]; then
+            pass "ExifTool reads the GPS track ($EXIF_N points)"
+        else
+            fail "ExifTool reads the GPS track" "exiftool=$EXIF_N rverify=${GPS_N:-none}"
+        fi
+    else
+        skip "ExifTool reads the GPS track" "exiftool not installed"
+    fi
+    GPS_LISTED=$("$OUT/rverify" -g -k "$LOG_DIR/sign.key.pub" "$GPS_FILE" 2>/dev/null |
+        grep -c '  signed$' || true)
+    if [ "$GPS_LISTED" = "${GPS_N:-x}" ]; then
+        pass "rverify -g lists every GPS record as signed ($GPS_LISTED)"
+    else
+        fail "rverify -g lists every GPS record as signed" "listed=$GPS_LISTED records=${GPS_N:-none}"
+    fi
+    # A moved point fails its span; a cut file is truncation, not tampering
+    if python3 - "$GPS_FILE" "$LOG_DIR/gps-moved.mp4" "$LOG_DIR/gps-cut.mp4" <<'GPSMOD_EOF'
+import struct, sys
+d = bytearray(open(sys.argv[1], "rb").read())
+recs = []
+i = 0
+while True:
+    i = d.find(b"freeGPS ", i)
+    if i < 0:
+        break
+    recs.append(i - 4)
+    i += 8
+o = recs[1] + 0x80 + 0x10
+d[o:o + 8] = struct.pack("<d", struct.unpack("<d", d[o:o + 8])[0] + 0.01)
+open(sys.argv[2], "wb").write(d)
+open(sys.argv[3], "wb").write(open(sys.argv[1], "rb").read()[:recs[-1] + 100])
+GPSMOD_EOF
+    then
+        MOVED=$("$OUT/rverify" -g -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/gps-moved.mp4" 2>&1 || true)
+        if echo "$MOVED" | grep -q '  FAILED$' && echo "$MOVED" | grep -q 'RESULT: TAMPERED'; then
+            pass "moved GPS point fails its span"
+        else
+            fail "moved GPS point fails its span" "see rverify -g output"
+        fi
+        CUT=$("$OUT/rverify" -g -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/gps-cut.mp4" 2>&1 || true)
+        if echo "$CUT" | grep -q 'past the end of the file' &&
+            echo "$CUT" | grep -q 'RESULT: VERIFIED'; then
+            pass "cut recording is truncated, not tampered"
+        else
+            fail "cut recording is truncated, not tampered" "$(echo "$CUT" | tail -1)"
+        fi
+    else
+        fail "GPS edit legs" "could not build the modified copies"
+    fi
+    if python3 - "$GPS_FILE" "$LOG_DIR/gps-tampered.mp4" <<'GPSIDX_EOF'
+import struct, sys
+d = bytearray(open(sys.argv[1], "rb").read())
+moov = d.index(b"moov") - 4
+i = d.index(b"gps ", moov) - 4
+first = struct.unpack(">I", d[i + 16:i + 20])[0]
+d[i + 16:i + 20] = struct.pack(">I", first + 1)
+open(sys.argv[2], "wb").write(d)
+GPSIDX_EOF
+    then
+        if "$OUT/rverify" -k "$LOG_DIR/sign.key.pub" "$LOG_DIR/gps-tampered.mp4" \
+            > "$LOG_DIR/rverify-gps-tamper.log" 2>&1; then
+            fail "doctored GPS index rejected" "rverify passed it"
+        else
+            pass "doctored GPS index rejected"
+        fi
+    else
+        fail "doctored GPS index rejected" "could not build the tampered copy"
+    fi
+else
+    skip "GPS records in recordings" "no recording or rverify missing"
 fi
 "$OUT/raptorctl" rmr enable > /dev/null 2>&1
 
@@ -1167,6 +1591,94 @@ else
     skip "timelapse packet checks" "ffprobe not installed"
 fi
 
+# ── Motion mode: a trigger writes the clip only, and only when on ──
+# In motion mode the recording flag is the clip's trigger. The
+# continuous writer must not run on it as well (each event would be
+# written twice, as a clip and as a segment), and a trigger must be
+# refused while recording is switched off: rmr also runs for the
+# timelapse alone. A second rmr runs here with mode = motion on its
+# own storage path (rmr creates no folder on the root filesystem, so
+# the clip folder is made here); the continuous one comes back after.
+echo ""
+echo "=== Motion-mode recording ==="
+MOTION_CONFIG="$LOG_DIR/test-motion.conf"
+sed -e 's|^mode = continuous|mode = motion|' \
+    -e "s|^storage_path = .*|storage_path = $LOG_DIR/rec-motion|" \
+    "$CONFIG" > "$MOTION_CONFIG"
+rm -rf "$LOG_DIR/rec-motion"
+mkdir -p "$LOG_DIR/rec-motion/clips"
+kill "$RMR_PID" 2>/dev/null || true
+wait "$RMR_PID" 2>/dev/null || true
+start_daemon rmr-motion "$OUT/rmr" -c "$MOTION_CONFIG" -f -d
+RMR_PID=${DAEMON_PIDS##* }
+sleep 2
+check_contains "rmr status reports motion mode" '"mode":"motion"' "$OUT/raptorctl" rmr status
+"$OUT/raptorctl" test-motion 4 > "$LOG_DIR/test-motion.out" 2>&1 || true
+sleep 1
+CLIPS=$(find "$LOG_DIR/rec-motion/clips" -name '*.mp4' 2>/dev/null | wc -l)
+SEGS=$(find "$LOG_DIR/rec-motion" -name '*.mp4' -not -path '*/clips/*' \
+    -not -path '*/timelapse/*' 2>/dev/null | wc -l)
+if [ "$CLIPS" -ge 1 ]; then
+    pass "motion trigger writes a clip ($CLIPS)"
+else
+    fail "motion trigger writes a clip" "no clip under rec-motion/clips"
+fi
+if [ "$SEGS" -eq 0 ]; then
+    pass "motion trigger writes no continuous segment"
+else
+    fail "motion trigger writes no continuous segment" "$SEGS segment(s) beside the clip"
+fi
+"$OUT/raptorctl" rmr disable > /dev/null 2>&1
+check_contains "motion trigger refused while recording is off" "recording is off" \
+    "$OUT/raptorctl" test-motion 2
+if "$OUT/raptorctl" test-motion 1 > /dev/null 2>&1; then
+    fail "test-motion fails when the trigger is refused" "exit status 0"
+else
+    pass "test-motion fails when the trigger is refused"
+fi
+check_contains "resume refused after disable" "recording is off" "$OUT/raptorctl" rmr resume
+check_contains "disabled: resume left recording off" '"recording":false' "$OUT/raptorctl" rmr status
+check_contains "status reports recording as off" '"enabled":false' "$OUT/raptorctl" rmr status
+sleep 1
+CLIPS_AFTER=$(find "$LOG_DIR/rec-motion/clips" -name '*.mp4' 2>/dev/null | wc -l)
+if [ "$CLIPS_AFTER" -eq "$CLIPS" ]; then
+    pass "refused trigger writes no clip"
+else
+    fail "refused trigger writes no clip" "$CLIPS clip(s) before, $CLIPS_AFTER after"
+fi
+kill "$RMR_PID" 2>/dev/null || true
+wait "$RMR_PID" 2>/dev/null || true
+
+# Mode both, paused: "pause" stops continuous recording only, and a
+# trigger must still write its clip (a parked dashcam records impacts
+# through "start" while its continuous recording is paused).
+echo ""
+echo "=== Mode both: a trigger while paused ==="
+BOTH_CONFIG="$LOG_DIR/test-both.conf"
+sed -e 's|^mode = continuous|mode = both|'     -e "s|^storage_path = .*|storage_path = $LOG_DIR/rec-both|"     "$CONFIG" > "$BOTH_CONFIG"
+rm -rf "$LOG_DIR/rec-both"
+mkdir -p "$LOG_DIR/rec-both/clips"
+start_daemon rmr-both "$OUT/rmr" -c "$BOTH_CONFIG" -f -d
+RMR_PID=${DAEMON_PIDS##* }
+sleep 2
+check_contains "rmr pause (mode both)" "ok" "$OUT/raptorctl" rmr pause
+check_contains "paused: continuous off, recording still on" '"recording":false,"clip":false,"enabled":true'     "$OUT/raptorctl" rmr status
+BOTH_CLIPS=$(find "$LOG_DIR/rec-both/clips" -name '*.mp4' 2>/dev/null | wc -l)
+check_contains "trigger accepted while paused" "ok" "$OUT/raptorctl" test-motion 3
+sleep 1
+BOTH_AFTER=$(find "$LOG_DIR/rec-both/clips" -name '*.mp4' 2>/dev/null | wc -l)
+if [ "$BOTH_AFTER" -gt "$BOTH_CLIPS" ]; then
+    pass "trigger while paused writes a clip ($BOTH_CLIPS -> $BOTH_AFTER)"
+else
+    fail "trigger while paused writes a clip" "$BOTH_CLIPS clip(s) before, $BOTH_AFTER after"
+fi
+check_contains "still paused after the clip" '"recording":false' "$OUT/raptorctl" rmr status
+kill "$RMR_PID" 2>/dev/null || true
+wait "$RMR_PID" 2>/dev/null || true
+start_daemon rmr "$OUT/rmr" -c "$CONFIG" -f -d
+RMR_PID=${DAEMON_PIDS##* }
+sleep 1
+
 # ── ONVIF backchannel: client audio reaches the speaker ring ──
 # rsd's receive path (sendonly SETUP, RTP over an interleaved channel,
 # PCMU decode, publish) had no x86 coverage at all -- it was exercised
@@ -1219,9 +1731,9 @@ for sec in desc.split("m=")[1:]:
 if not ctl:
     print("NO_CONTROL"); sys.exit(0)
 
-# A backchannel-only session has nothing to play: set up the video
-# track first, exactly as a real ONVIF client does, then the
-# sendonly track beside it.
+# Set up the video track first, as some ONVIF clients do, then the
+# sendonly track beside it. The backchannel-only session that other
+# clients open is covered by the next test.
 s.sendall(f"SETUP {base}/video RTSP/1.0\r\nCSeq: 2\r\n"
           f"Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n".encode())
 vsetup, buf = rsp(s, buf)
@@ -1288,6 +1800,100 @@ if [ "${BC_SEQ:-0}" -gt 0 ] 2>/dev/null; then
     pass "backchannel audio reaches the speaker ring ($BC_SEQ frames published)"
 else
     fail "backchannel speaker ring" "rsd published nothing (write_seq=${BC_SEQ:-none})"
+fi
+
+# ── ONVIF backchannel-only session: PLAY is accepted ──
+# Talk-back clients that already receive video elsewhere (Scrypted's
+# ONVIF intercom, for one) open a separate session that sets up only
+# the sendonly track, then PLAY. With the backchannel Require tag the
+# ONVIF Streaming Specification defines PLAY as also starting the
+# client-to-server audio, so this PLAY must succeed and the audio must
+# reach the speaker ring.
+BC_ONLY_BEFORE=$(timeout 5 "$OUT/ringdump" speaker 2>&1 |
+                 sed -n 's/.*Write seq: *\([0-9]*\).*/\1/p' | head -1)
+python3 - > "$LOG_DIR/backchannel-only.out" 2>&1 <<'BCO_EOF' &
+import socket, struct, sys, time
+
+def rsp(sock, buf):
+    while b"\r\n\r\n" not in buf[0]:
+        d = sock.recv(4096)
+        if not d:
+            return "", buf
+        buf[0] += d
+    head, _, rest = buf[0].partition(b"\r\n\r\n")
+    txt = head.decode(errors="replace")
+    clen = 0
+    for line in txt.split("\r\n"):
+        if line.lower().startswith("content-length:"):
+            clen = int(line.split(":", 1)[1])
+    while len(rest) < clen:
+        rest += sock.recv(4096)
+    body, buf[0] = rest[:clen], rest[clen:]
+    return txt + "\r\n\r\n" + body.decode(errors="replace"), buf
+
+REQ = "Require: www.onvif.org/ver20/backchannel\r\n"
+s = socket.create_connection(("127.0.0.1", 15554), timeout=10)
+buf = [b""]
+base = "rtsp://127.0.0.1:15554/stream0"
+s.sendall(f"DESCRIBE {base} RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n{REQ}\r\n".encode())
+desc, buf = rsp(s, buf)
+ctl = None
+for sec in desc.split("m=")[1:]:
+    if "a=sendonly" in sec:
+        for line in sec.split("\n"):
+            if line.strip().startswith("a=control:"):
+                ctl = line.strip().split(":", 1)[1]
+if not ctl:
+    print("NO_CONTROL"); sys.exit(0)
+
+url = ctl if ctl.startswith("rtsp") else base + "/" + ctl
+s.sendall(f"SETUP {url} RTSP/1.0\r\nCSeq: 2\r\n"
+          f"Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n{REQ}\r\n".encode())
+setup, buf = rsp(s, buf)
+sid = ""
+for line in setup.split("\r\n"):
+    if line.lower().startswith("session:"):
+        sid = line.split(":", 1)[1].split(";")[0].strip()
+if " 200 " not in setup.split("\r\n")[0]:
+    print("SETUP_FAILED"); sys.exit(0)
+
+s.sendall(f"PLAY {base} RTSP/1.0\r\nCSeq: 3\r\nSession: {sid}\r\n{REQ}"
+          f"Range: npt=0.000-\r\n\r\n".encode())
+play, buf = rsp(s, buf)
+print("PLAY=" + play.split("\r\n")[0])
+if " 200 " not in play.split("\r\n")[0]:
+    sys.exit(0)
+
+seq = ts = 0
+for _ in range(50):
+    rtp = struct.pack("!BBHII", 0x80, 0, seq & 0xFFFF, ts, 0x5EED1234) + b"\xff" * 160
+    s.sendall(b"\x24" + struct.pack("!BH", 0, len(rtp)) + rtp)
+    seq += 1; ts += 160
+    time.sleep(0.005)
+print("SENT=50", flush=True)
+time.sleep(6.0)
+s.close()
+BCO_EOF
+BC_ONLY_PID=$!
+BC_ONLY_SEQ=0
+for _ in $(seq 1 40); do
+    BC_ONLY_SEQ=$(timeout 5 "$OUT/ringdump" speaker 2>&1 |
+                  sed -n 's/.*Write seq: *\([0-9]*\).*/\1/p' | head -1)
+    [ "${BC_ONLY_SEQ:-0}" -gt "${BC_ONLY_BEFORE:-0}" ] 2>/dev/null && break
+    sleep 0.25
+done
+wait $BC_ONLY_PID 2>/dev/null
+BC_ONLY_OUT=$(cat "$LOG_DIR/backchannel-only.out" 2>/dev/null)
+
+if echo "$BC_ONLY_OUT" | grep -q "PLAY=RTSP/1.0 200"; then
+    pass "backchannel-only session: PLAY accepted"
+else
+    fail "backchannel-only PLAY" "$(echo "$BC_ONLY_OUT" | grep -E 'PLAY=|FAILED|NO_' | head -1)"
+fi
+if [ "${BC_ONLY_SEQ:-0}" -gt "${BC_ONLY_BEFORE:-0}" ] 2>/dev/null; then
+    pass "backchannel-only audio reaches the speaker ring (write_seq ${BC_ONLY_BEFORE:-0} -> $BC_ONLY_SEQ)"
+else
+    fail "backchannel-only speaker ring" "write_seq stayed at ${BC_ONLY_BEFORE:-none}"
 fi
 
 # ── Backchannel multi-codec offer: every advertised PT must decode ──
@@ -1865,6 +2471,84 @@ then
 else
     fail "aac ring intervals sit on the 1024-sample grid" "chunk-grid weave (60/60/80ms) or no frames"
 fi
+
+# ── Extra audio outputs: one capture, several codecs ──
+# [audio2] / [audio3] feed the same PCM to further encoders publishing to
+# rings "audio2" / "audio3", on demand by default (encoded only while a
+# consumer holds the ring). Real camera layout: "audio" AAC always on,
+# "audio2" Opus for live view, "audio3" low-rate AAC for recording. The
+# primary ring must carry on unchanged.
+AX_CONF="$LOG_DIR/test-audio-extra.conf"
+sed 's/^codec = l16/codec = aac/' "$CONFIG" > "$AX_CONF"
+printf '\n[audio2]\ncodec = opus\n\n[audio3]\ncodec = aac\nbitrate = 32000\n' >> "$AX_CONF"
+pkill -f "$OUT/rad" 2>/dev/null || true
+sleep 1
+start_daemon rad "$OUT/rad" -c "$AX_CONF" -f -d
+sleep 4
+AX_STATUS=$("$OUT/raptorctl" rad status 2>/dev/null || true)
+if echo "$AX_STATUS" | grep -q '"codec":"aac"' &&
+   echo "$AX_STATUS" | grep -q '"ring":"audio2","codec":"opus","on_demand":true' &&
+   echo "$AX_STATUS" | grep -q '"ring":"audio3","codec":"aac","on_demand":true'; then
+    pass "rad status lists audio aac + audio2 opus + audio3 aac (on demand)"
+else
+    fail "rad status lists audio aac + audio2 opus + audio3 aac (on demand)" "$AX_STATUS"
+fi
+if echo "$AX_STATUS" | grep -q '"running":true'; then
+    fail "extra outputs paused with no readers" "$AX_STATUS"
+else
+    pass "extra outputs paused with no readers"
+fi
+A1_N=$("$OUT/ringdump" audio -f -n 10 2>&1 | grep -c 'dt=' || true)
+if [ "$A1_N" -ge 5 ]; then
+    pass "primary audio ring publishes with extra outputs configured"
+else
+    fail "primary audio ring publishes with extra outputs configured" "$A1_N frames"
+fi
+# ringdump acquires the ring, which wakes an on-demand encoder
+A2_DTS=$("$OUT/ringdump" audio2 -f -n 40 2>&1 | sed -n 's/.*dt=\([0-9]*\).*/\1/p' | tail -30)
+if [ -n "$A2_DTS" ] && python3 - <<PYEOF3
+import sys
+dts = [int(x) for x in """$A2_DTS""".split()]
+bad = [d for d in dts if abs(d - 20000) > 1500]
+print(f"audio2 (opus) ring: {len(dts)} intervals, ideal 20000us, off-grid: {bad}")
+sys.exit(1 if bad or len(dts) < 20 else 0)
+PYEOF3
+then
+    pass "audio2 ring carries Opus on the 20ms grid when acquired"
+else
+    fail "audio2 ring carries Opus on the 20ms grid when acquired" "no frames or off-grid"
+fi
+A3_DTS=$("$OUT/ringdump" audio3 -f -n 25 2>&1 | sed -n 's/.*dt=\([0-9]*\).*/\1/p' | tail -20)
+if [ -n "$A3_DTS" ] && python3 - <<PYEOF4
+import sys
+dts = [int(x) for x in """$A3_DTS""".split()]
+ideal = 1024 * 1000000 // 16000
+bad = [d for d in dts if abs(d - ideal) > 1500]
+print(f"audio3 (aac) ring: {len(dts)} intervals, ideal {ideal}us, off-grid: {bad}")
+sys.exit(1 if bad or len(dts) < 10 else 0)
+PYEOF4
+then
+    pass "audio3 ring carries AAC on the 1024-sample grid when acquired"
+else
+    fail "audio3 ring carries AAC on the 1024-sample grid when acquired" "no frames or off-grid"
+fi
+sleep 1
+AX_STATUS=$("$OUT/raptorctl" rad status 2>/dev/null || true)
+if echo "$AX_STATUS" | grep -q '"running":true'; then
+    fail "extra outputs pause again after readers release" "$AX_STATUS"
+else
+    pass "extra outputs pause again after readers release"
+fi
+# audio-restart rebuilds all outputs
+"$OUT/raptorctl" rad audio-restart >/dev/null 2>&1 || true
+sleep 3
+A3_N=$("$OUT/ringdump" audio3 -f -n 10 2>&1 | grep -c 'dt=' || true)
+if [ "$A3_N" -ge 5 ]; then
+    pass "audio3 ring comes back after audio-restart"
+else
+    fail "audio3 ring comes back after audio-restart" "$A3_N frames"
+fi
+
 pkill -f "$OUT/rad" 2>/dev/null || true
 sleep 1
 start_daemon rad "$OUT/rad" -c "$CONFIG" -f -d
@@ -1940,6 +2624,165 @@ else
     fail "a settable sensor still reports the rate it was given" \
         "expected a plain 'sensor0 fps: 25' and no unsupported-platform line"
 fi
+
+# ── Extra streams: a video stream per spare framesource slot ──
+# [stream2] adds a stream on the sensor's third framesource, encoded only
+# while it is read; ring = aux names its ring (default "stream2"). Extra
+# streams are attached after every base stream has started, so that when
+# encoder memory runs out it is the extra that goes without, never main:
+# the mock's RSS_MOCK_ENC_CREATE_FAIL plays the IMP encoder refusing a
+# channel for want of rmem. Main runs at 20 fps here against a 25 fps
+# sensor so the extra's default rate can be told apart from the sensor's.
+echo ""
+echo "=== Extra streams ==="
+
+AUX_CONF="$LOG_DIR/test-aux.conf"
+{
+    # Earlier legs persist runtime changes into the suite config, so set
+    # main's rate inside [stream0] rather than trusting what is there
+    awk '/^\[/ { sect = $0 } sect == "[stream0]" && /^fps *=/ { $0 = "fps = 20" } { print }' "$CONFIG"
+    printf '\n[stream2]\nenabled = true\nring = aux\nwidth = 1280\nheight = 720\nbitrate = 1500000\nlinger = 2\n'
+} > "$AUX_CONF"
+
+aux_rvd() {
+    pkill -f "$OUT/rvd" 2>/dev/null || true
+    sleep 1
+    start_daemon rvd env "$@" "$OUT/rvd" -c "$AUX_CONF" -f -d
+    sleep 2
+}
+ring_field() { "$OUT/ringdump" "$1" 2>&1 | sed -n "s/.*$2: *\([0-9x]*\).*/\1/p" | head -1; }
+main_moves() {
+    m1=$(ring_field main "Write seq")
+    sleep 1
+    m2=$(ring_field main "Write seq")
+    [ -n "$m1" ] && [ -n "$m2" ] && [ "$m2" -gt "$m1" ]
+}
+
+# Off by default: the suite config has no [stream2]
+if grep -q "extra \[" "$LOG_DIR/rvd.log" 2>/dev/null; then
+    fail "no extra stream without [stream2]" "rvd logged an extra-stream line on the default config"
+else
+    pass "no extra stream without [stream2]"
+fi
+
+aux_rvd
+if grep -q "extra \[stream2\]: attached as stream4 (1280x720.*ring aux)" "$LOG_DIR/rvd.log" 2>/dev/null; then
+    pass "aux attaches as stream4 at its configured size"
+else
+    fail "aux attaches as stream4 at its configured size" "no 'extra [stream2]: attached' line"
+fi
+check_contains "status names the extra stream's ring" '"ring":"aux"' "$OUT/raptorctl" rvd status
+check_contains "status names main's ring" '"ring":"main"' "$OUT/raptorctl" rvd status
+check "aux ring advertises 1280x720" test "$(ring_field aux Size)" = "1280x720"
+check "aux defaults to main's rate, not the sensor's" \
+    sh -c "'$OUT/raptorctl' rvd get-fps 4 | grep -q '\"fps_num\":[ ]*20'"
+
+a1=$(ring_field aux "Write seq")
+sleep 1
+a2=$(ring_field aux "Write seq")
+check "aux encodes nothing while nobody reads it" test -n "$a1" -a "$a1" = "$a2"
+
+AUX_DUMP=$(timeout 10 "$OUT/ringdump" aux -f -n 10 2>&1 || true)
+if [ "$(echo "$AUX_DUMP" | grep -c 'len=')" -ge 10 ]; then
+    pass "a reader gets aux frames"
+else
+    fail "a reader gets aux frames" "fewer than 10 frames in 10s"
+fi
+case "$(echo "$AUX_DUMP" | grep 'len=' | head -1)" in
+    *key=1*) pass "the first aux frame a reader gets is a keyframe" ;;
+    *) fail "the first aux frame a reader gets is a keyframe" "first frame is not key=1" ;;
+esac
+
+# linger = 2: the encoder keeps going a while after the reader leaves,
+# so a reader that comes straight back finds it warm, keyframe first
+a1=$(ring_field aux "Write seq")
+sleep 0.5
+a2=$(ring_field aux "Write seq")
+check "aux keeps encoding for its linger after the reader leaves" \
+    test -n "$a1" -a -n "$a2" -a "${a2:-0}" -gt "${a1:-0}"
+AUX_DUMP=$(timeout 10 "$OUT/ringdump" aux -f -n 3 2>&1 || true)
+# A reader joining a running encoder first sees the newest frame already
+# in the ring and the one being encoded; the IDR its return asks for is
+# the next. Without that request it would wait out the GOP (50 here).
+if echo "$AUX_DUMP" | grep 'len=' | head -3 | grep -q 'key=1'; then
+    pass "a reader back within the linger gets a keyframe at once"
+else
+    fail "a reader back within the linger gets a keyframe at once" "no key=1 in the first three frames"
+fi
+sleep 3
+a1=$(ring_field aux "Write seq")
+sleep 1
+a2=$(ring_field aux "Write seq")
+check "aux pauses once the linger runs out" test -n "$a1" -a "$a1" = "$a2"
+check "main keeps running beside aux" main_moves
+
+check_contains "aux takes a runtime bitrate" "ok" "$OUT/raptorctl" rvd set-bitrate 4 800000
+check_contains "aux reports the runtime bitrate" "800000" "$OUT/raptorctl" rvd get-bitrate 4
+check_contains "aux refuses to be larger than main" "larger than main" \
+    "$OUT/raptorctl" rvd set-resolution 4 2560 1440
+check_contains "aux resizes within main" "ok" "$OUT/raptorctl" rvd set-resolution 4 960 540
+check "aux ring follows the resize" test "$(ring_field aux Size)" = "960x540"
+check_contains "aux keeps its runtime bitrate across a resize" "800000" \
+    "$OUT/raptorctl" rvd get-bitrate 4
+
+# Rebuilding main takes aux down and puts it back last
+AUX_ATTACHES=$(grep -c "extra \[stream2\]: attached" "$LOG_DIR/rvd.log" || true)
+check_contains "main restarts with aux attached" "ok" "$OUT/raptorctl" rvd stream-restart 0
+sleep 2
+if [ "$(grep -c "extra \[stream2\]: attached" "$LOG_DIR/rvd.log" || true)" -gt "$AUX_ATTACHES" ]; then
+    pass "aux is re-attached after main restarts"
+else
+    fail "aux is re-attached after main restarts" "no new 'extra [stream2]: attached' line"
+fi
+check "main runs after its restart" main_moves
+AUX_DUMP=$(timeout 10 "$OUT/ringdump" aux -f -n 3 2>&1 || true)
+if [ "$(echo "$AUX_DUMP" | grep -c 'len=')" -ge 3 ]; then
+    pass "aux delivers frames after main restarts"
+else
+    fail "aux delivers frames after main restarts" "no aux frames"
+fi
+
+# No encoder memory for aux at all: rvd runs without it, main untouched
+aux_rvd RSS_MOCK_ENC_CREATE_FAIL=4
+if grep -q "extra \[stream2\]: 1280x720 doesn't fit .* running without it" "$LOG_DIR/rvd.log" 2>/dev/null; then
+    pass "aux that doesn't fit is dropped with a warning"
+else
+    fail "aux that doesn't fit is dropped with a warning" "no 'running without it' line"
+fi
+check "main runs when aux doesn't fit" main_moves
+check_contains "a dropped aux is not a channel" "need valid video channel" \
+    "$OUT/raptorctl" rvd stream-restart 4
+
+# Room for 720p but not 1080p: a resize that doesn't fit goes back
+aux_rvd RSS_MOCK_ENC_CREATE_FAIL=4:921600
+check_contains "an aux resize that doesn't fit is refused" "kept old settings" \
+    "$OUT/raptorctl" rvd set-resolution 4 1920 1080
+check "aux is back at its old size" test "$(ring_field aux Size)" = "1280x720"
+AUX_DUMP=$(timeout 10 "$OUT/ringdump" aux -f -n 3 2>&1 || true)
+if [ "$(echo "$AUX_DUMP" | grep -c 'len=')" -ge 3 ]; then
+    pass "aux still delivers frames after a refused resize"
+else
+    fail "aux still delivers frames after a refused resize" "no aux frames"
+fi
+check "main runs after a refused aux resize" main_moves
+
+# No ring key: the ring is named after the section. A name a base stream
+# or another daemon owns is refused and the default used instead.
+sed 's/^ring = aux$/ring = main/' "$AUX_CONF" > "$AUX_CONF.tmp" && mv "$AUX_CONF.tmp" "$AUX_CONF"
+aux_rvd
+if grep -q "\[stream2\] ring = main is not usable" "$LOG_DIR/rvd.log" 2>/dev/null; then
+    pass "a reserved ring name is refused"
+else
+    fail "a reserved ring name is refused" "no 'ring = main is not usable' warning"
+fi
+check "the refused name falls back to ring stream2" test "$(ring_field stream2 Size)" = "1280x720"
+check "main is still main's ring" main_moves
+
+# Back to the suite's own rvd for the legs that follow
+pkill -f "$OUT/rvd" 2>/dev/null || true
+sleep 1
+start_daemon rvd "$OUT/rvd" -c "$CONFIG" -f -d
+sleep 2
 
 if [ "$KEEP" = "1" ]; then
     echo ""
@@ -2153,6 +2996,74 @@ elif echo "$PAUSE_OUT" | grep -q "PAUSED_DROPPED=1"; then
 else
     fail "geometry change drops a PAUSEd client" \
         "paused client still connected 10s after set-resolution"
+fi
+
+# ── DESCRIBE right after rsd starts carries the parameter sets ──
+# A fresh reader has cached no SPS/PPS until its first keyframe, and a
+# client that reconnects the moment the port opens (go2rtc after a
+# restart) keeps the SDP it got for as long as it stays connected.
+# Without sprop-parameter-sets go2rtc builds its MSE init segment from a
+# placeholder SPS. Restart rsd, DESCRIBE both streams as soon as the
+# port accepts, and require the parameter sets in every answer.
+EARLY_RUNS=5
+EARLY_BAD=0
+EARLY_LAST=""
+for run in $(seq 1 $EARLY_RUNS); do
+    kill "$RSD_PID" 2>/dev/null || true
+    wait "$RSD_PID" 2>/dev/null || true
+    "$OUT/rsd" -c "$CONFIG" -f -d >> "$LOG_DIR/rsd.log" 2>&1 &
+    RSD_PID=$!
+    DAEMON_PIDS="$DAEMON_PIDS $RSD_PID"
+    EARLY_LAST=$(python3 - <<'EARLY_EOF'
+import socket, threading, time
+deadline = time.monotonic() + 10
+while True:
+    try:
+        socket.create_connection(("127.0.0.1", 15554), timeout=0.05).close()
+        break
+    except OSError:
+        if time.monotonic() > deadline:
+            print("NO_PORT"); raise SystemExit
+        time.sleep(0.005)
+res = {}
+def describe(path, want):
+    s = socket.create_connection(("127.0.0.1", 15554), timeout=5)
+    s.sendall(f"DESCRIBE rtsp://127.0.0.1:15554/{path} RTSP/1.0\r\n"
+              "CSeq: 1\r\nAccept: application/sdp\r\n\r\n".encode())
+    buf = b""
+    while True:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+        head, sep, body = buf.partition(b"\r\n\r\n")
+        if sep:
+            n = [int(l.split(b":")[1]) for l in head.split(b"\r\n")
+                 if l.lower().startswith(b"content-length:")]
+            if not n or len(body) >= n[0]:
+                break
+    s.close()
+    res[path] = b" 200 " in buf.split(b"\r\n")[0] and all(w in buf for w in want)
+ts = [threading.Thread(target=describe, args=a) for a in
+      (("stream0", [b"sprop-parameter-sets="]),
+       ("stream1", [b"sprop-vps=", b"sprop-sps=", b"sprop-pps="]))]
+for t in ts:
+    t.start()
+for t in ts:
+    t.join()
+print(" ".join(f"{k}={'ok' if v else 'MISSING'}" for k, v in sorted(res.items())))
+EARLY_EOF
+)
+    case "$EARLY_LAST" in
+        "stream0=ok stream1=ok") ;;
+        *) EARLY_BAD=$((EARLY_BAD + 1)) ;;
+    esac
+done
+if [ "$EARLY_BAD" -eq 0 ]; then
+    pass "DESCRIBE right after rsd starts carries the parameter sets ($EARLY_RUNS restarts)"
+else
+    fail "DESCRIBE right after rsd starts carries the parameter sets" \
+        "$EARLY_BAD of $EARLY_RUNS restarts answered without them (last: $EARLY_LAST)"
 fi
 
 # ── Recovery invariants: RTP through disturbances ──

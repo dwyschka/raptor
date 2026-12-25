@@ -53,7 +53,7 @@ rm -f "$OUT/.build-ok"
 if [ "$1" = "clean" ]; then
     rm -f "$OUT"/*.o "$OUT"/*.a "$OUT"/rss_build_info.c
     rm -f "$OUT"/rvd "$OUT"/rsd "$OUT"/rad "$OUT"/rhd "$OUT"/rod "$OUT"/ric
-    rm -f "$OUT"/rmd "$OUT"/rmr "$OUT"/rwc "$OUT"/rwd "$OUT"/rsp "$OUT"/rsr
+    rm -f "$OUT"/rmd "$OUT"/rtd "$OUT"/rcd "$OUT"/rmr "$OUT"/rwc "$OUT"/rwd "$OUT"/rsp "$OUT"/rsr
     rm -f "$OUT"/raptorctl "$OUT"/ringdump "$OUT"/rac "$OUT"/create_rings
     rm -rf "$OUT"/mbedtls-build "$OUT"/mbedtls-install "$OUT"/compy-build "$OUT"/srt-build "$OUT"/srt-install
     echo "Cleaned asan-out/ (deps kept — use distclean to remove)"
@@ -95,7 +95,7 @@ if [ -n "$PREV_SAN" ] && [ "$PREV_SAN" != "$SAN_LABEL" ]; then
     # asan binaries for tsan runs. Derive the list instead of naming it.
     find "$OUT" -name '*.a' -print0 2>/dev/null | xargs -0r rm -f
     rm -rf "$OUT"/mbedtls-build "$OUT"/mbedtls-install "$OUT"/compy-build \
-        "$OUT"/srt-build "$OUT"/srt-install "$OUT"/faac-build
+        "$OUT"/srt-build "$OUT"/srt-install "$OUT"/faac-build "$OUT"/faac-install
     rm -f "$OUT"/schrift.o
 fi
 # The stamp is written at the END, with .build-ok: it records what was
@@ -109,11 +109,13 @@ fi
 # A third argument pins the clone to that tag: the checkout is made once
 # and never pulled, since a detached tag checkout with a single fetch
 # refspec fast-forwards straight back onto master. faac needs this: the
-# firmware builds the 2.1 release and upstream master changed the
+# firmware builds a tagged release and upstream master changed the
 # faac_params_init signature on 2026-08-20, which broke this build for
-# everyone whose deps clone had been updated since.
+# everyone whose deps clone had been updated since. The clone lives in
+# deps/faac3: an old deps/faac from knik0/faac has no faac-3.0.1 tag.
 clone_or_pull() {
-    local name="$1" url="$2" ref="$3" dir="$DEPS/$name"
+    local name="$1" url="$2" ref="$3"
+    local dir="$DEPS/$name"
     if [ -d "$dir/.git" ]; then
         if [ -n "$ref" ]; then
             if [ "$(git -C "$dir" describe --tags --exact-match 2>/dev/null)" != "$ref" ]; then
@@ -128,6 +130,10 @@ clone_or_pull() {
     else
         echo "  clone   $name${ref:+ ($ref)}"
         git clone --depth 1 -q ${ref:+--branch "$ref"} "$url" "$dir"
+    fi
+    # raptor-hal's tests build against its ingenic-headers submodule
+    if [ "$name" = raptor-hal ]; then
+        git -C "$dir" submodule update --init --depth 1 -q
     fi
 }
 
@@ -149,15 +155,17 @@ find_or_clone raptor-ipc    https://github.com/gtxaspec/raptor-ipc.git    IPC_DI
 find_or_clone raptor-hal    https://github.com/gtxaspec/raptor-hal.git    HAL_DIR
 find_or_clone compy         https://github.com/gtxaspec/compy.git         COMPY_DIR
 find_or_clone libschrift    https://github.com/tomolt/libschrift.git      SCHRIFT_DIR
-find_or_clone faac          https://github.com/knik0/faac.git             FAAC_DIR faac-2.1
-find_or_clone ESP8266Audio  https://github.com/earlephilhower/ESP8266Audio.git ESP8266AUDIO_DIR
+find_or_clone faac3         https://github.com/FreewareAdvancedAudio/faac.git FAAC_DIR faac-3.0.1
 
 # Build mbedTLS from source with DTLS-SRTP enabled
 MBEDTLS_VER="3.6.6"
 MBEDTLS_DIR="$DEPS/mbedtls-$MBEDTLS_VER"
 MBEDTLS_BUILD="$OUT/mbedtls-build"
 MBEDTLS_PREFIX="$OUT/mbedtls-install"
-if [ ! -f "$MBEDTLS_PREFIX/lib/libmbedtls.a" ]; then
+# Threading as in thingino's mbedTLS: rhd and rwd handshake on several threads
+if [ ! -f "$MBEDTLS_PREFIX/lib/libmbedtls.a" ] ||
+   ! grep -q '^#define MBEDTLS_THREADING_PTHREAD' "$MBEDTLS_PREFIX/include/mbedtls/mbedtls_config.h"; then
+    rm -rf "$MBEDTLS_BUILD" "$MBEDTLS_PREFIX"
     if [ ! -d "$MBEDTLS_DIR" ]; then
         echo "  fetch   mbedtls-$MBEDTLS_VER"
         curl -sL "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-$MBEDTLS_VER/mbedtls-$MBEDTLS_VER.tar.bz2" \
@@ -168,6 +176,11 @@ if [ ! -f "$MBEDTLS_PREFIX/lib/libmbedtls.a" ]; then
     sed -i 's|//#define MBEDTLS_SSL_DTLS_SRTP|#define MBEDTLS_SSL_DTLS_SRTP|' \
         "$MBEDTLS_DIR/include/mbedtls/mbedtls_config.h"
     sed -i 's|//#define MBEDTLS_SSL_PROTO_DTLS|#define MBEDTLS_SSL_PROTO_DTLS|' \
+        "$MBEDTLS_DIR/include/mbedtls/mbedtls_config.h"
+    sed -i 's|^//#define MBEDTLS_THREADING_C|#define MBEDTLS_THREADING_C|; s|^//#define MBEDTLS_THREADING_PTHREAD|#define MBEDTLS_THREADING_PTHREAD|' \
+        "$MBEDTLS_DIR/include/mbedtls/mbedtls_config.h"
+    # Its unlocked operation counters are all TSan would report under concurrent handshakes
+    sed -i 's|^#define MBEDTLS_SELF_TEST|//#define MBEDTLS_SELF_TEST|' \
         "$MBEDTLS_DIR/include/mbedtls/mbedtls_config.h"
     mkdir -p "$MBEDTLS_BUILD"
     cmake -S "$MBEDTLS_DIR" -B "$MBEDTLS_BUILD" \
@@ -215,7 +228,9 @@ if [ ! -f "$SRT_PREFIX/lib/libsrt.a" ]; then
     fi
     echo "=== libsrt $SRT_VER (cmake + mbedTLS) ==="
     mkdir -p "$SRT_BUILD"
+    # SRT 1.5.4 asks for CMake 2.8.12, which CMake 4 refuses outright
     cmake -S "$SRT_DIR" -B "$SRT_BUILD" \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
         -DCMAKE_C_FLAGS="$SANITIZE -O1 -g" \
         -DCMAKE_CXX_FLAGS="$SANITIZE -O1 -g" \
         -DCMAKE_BUILD_TYPE=Debug \
@@ -269,10 +284,10 @@ $CC $CFLAGS -c "$COMMON_DIR/src/rss_vui.c" -o "$OUT/rss_vui.o"
 $CC $CFLAGS -c "$COMMON_DIR/third_party/monocypher/monocypher.c" -o "$OUT/monocypher.o"
 $CC $CFLAGS -c "$COMMON_DIR/third_party/monocypher/monocypher-ed25519.c" -o "$OUT/monocypher-ed25519.o"
 $CC $CFLAGS -c "$COMMON_DIR/src/cJSON.c" -o "$OUT/cJSON.o"
-cat > "$OUT/rss_build_info.c" << 'BUILDEOF'
+cat > "$OUT/rss_build_info.c" << BUILDEOF
 const char *rss_build_hash = "asan";
 const char *rss_build_time = "asan-build";
-const char *rss_build_platform = "x86_64";
+const char *rss_build_platform = "$(uname -m)";
 BUILDEOF
 $CC $CFLAGS -c "$OUT/rss_build_info.c" -o "$OUT/rss_build_info.o"
 ar rcs "$OUT/librss_common.a" "$OUT"/rss_log.o "$OUT"/rss_config.o "$OUT"/rss_daemon.o "$OUT"/rss_util.o "$OUT"/rss_ctrl_common.o "$OUT"/rss_ctrl_client.o "$OUT"/rss_http.o "$OUT"/rss_ts.o "$OUT"/rss_sei.o "$OUT"/rss_sign.o "$OUT"/rss_jpeg.o "$OUT"/rss_aac.o "$OUT"/rss_media_clock.o "$OUT"/rss_vui.o "$OUT"/monocypher.o "$OUT"/monocypher-ed25519.o "$OUT"/cJSON.o
@@ -307,38 +322,36 @@ $CC -o "$OUT/rhd" "$OUT/rhd_main.o" "$OUT/rhd_http.o" "$OUT/rhd_audio.o" $LIBS $
 echo "  -> rhd"
 
 echo "=== RSD ==="
-# Helix AAC decoder (vendored inside ESP8266Audio) for the backchannel
-# AAC path. Same from-clone treatment as libfaac below; the Arduino
-# headers it expects are stubbed away, and it compiles under the
-# sanitizers on purpose -- this decoder eats network data.
-HELIX_AAC_DIR="$ESP8266AUDIO_DIR/src/libhelix-aac"
-HELIX_BUILD="$OUT/helix-aac-build"
-if [ ! -f "$HELIX_BUILD/libhelix-aac.a" ]; then
-    echo "=== libhelix-aac (from clone) ==="
-    mkdir -p "$HELIX_BUILD/stubs"
-    printf '%s\n' '#ifndef PGMSPACE_H' '#define PGMSPACE_H' '#include <stdint.h>' \
-        '#include <string.h>' '#define PROGMEM' '#define PGM_P const char *' \
-        '#define pgm_read_byte(x) (*(const uint8_t *)(x))' \
-        '#define pgm_read_word(x) (*(const uint16_t *)(x))' \
-        '#define pgm_read_dword(x) (*(const uint32_t *)(x))' \
-        '#define memcpy_P memcpy' '#endif' > "$HELIX_BUILD/stubs/pgmspace.h"
-    printf '%s\n' '#ifndef ARDUINO_H' '#define ARDUINO_H' '#include <stdint.h>' \
-        '#include "pgmspace.h"' '#endif' > "$HELIX_BUILD/stubs/Arduino.h"
-    for f in "$HELIX_AAC_DIR"/*.c; do
-        $CC $CFLAGS -w -DUSE_DEFAULT_STDLIB -I"$HELIX_BUILD/stubs" -I"$HELIX_AAC_DIR" -fPIC \
-            -c "$f" -o "$HELIX_BUILD/$(basename "${f%.c}").o"
-    done
-    ar rcs "$HELIX_BUILD/libhelix-aac.a" "$HELIX_BUILD"/*.o
-    echo "  -> libhelix-aac.a"
+# FAAC 3.0 from the clone -- 3.0 is not in Debian/Ubuntu yet. One
+# meson build gives both libraries: libfaad3 for the
+# backchannel here, libfaac for rad below. Both compile under the
+# sanitizers on purpose -- the decoder eats network data.
+FAAC_BUILD="$OUT/faac-build"
+FAAC_PREFIX="$OUT/faac-install"
+if [ ! -f "$FAAC_PREFIX/lib/libfaac.a" ] || [ ! -f "$FAAC_PREFIX/lib/libfaad3.a" ]; then
+    echo "=== libfaac + libfaad3 (from clone) ==="
+    rm -rf "$FAAC_BUILD"
+    CC=$CC meson setup "$FAAC_BUILD" "$FAAC_DIR" --prefix="$FAAC_PREFIX" --libdir=lib \
+        -Ddefault_library=static -Dbuildtype=plain -Dc_args="-O1 -g $SANITIZE" \
+        -Dc_link_args="$SANITIZE" -Dfrontend=false -Dmax-channels=2 \
+        -Dmuxer=false -Dresampler=false -Dmuxer-video=false \
+        -Dmuxer-fragmented=false -Dmuxer-chapters=false \
+        -Dencoder-drc=false -Ddecoder-drc=false -Ddecoder-dab=false -Ddecoder-ps=false >/dev/null
+    ninja -C "$FAAC_BUILD" >/dev/null
+    ninja -C "$FAAC_BUILD" install >/dev/null
+    echo "  -> libfaac.a libfaad3.a"
 fi
-RSD_CODEC_CFLAGS="-DRAPTOR_OPUS -DRAPTOR_AAC -I$HELIX_AAC_DIR"
+FAAC_CFLAGS="-I$FAAC_PREFIX/include"
+FAAC_LIBS="$FAAC_PREFIX/lib/libfaac.a"
+FAAD_LIBS="$FAAC_PREFIX/lib/libfaad3.a"
+RSD_CODEC_CFLAGS="-DRAPTOR_OPUS -DRAPTOR_AAC $FAAC_CFLAGS"
 $CC $CFLAGS $COMPY_CFLAGS $RSD_CODEC_CFLAGS -c "$RAPTOR_DIR/rsd/rsd_main.c" -o "$OUT/rsd_main.o"
 $CC $CFLAGS $COMPY_CFLAGS $RSD_CODEC_CFLAGS -c "$RAPTOR_DIR/rsd/rsd_server.c" -o "$OUT/rsd_server.o"
 $CC $CFLAGS $COMPY_CFLAGS $RSD_CODEC_CFLAGS -c "$RAPTOR_DIR/rsd/rsd_session.c" -o "$OUT/rsd_session.o"
 $CC $CFLAGS $COMPY_CFLAGS $RSD_CODEC_CFLAGS -c "$RAPTOR_DIR/rsd/rsd_ring_reader.c" -o "$OUT/rsd_ring_reader.o"
 $CC $CFLAGS $COMPY_CFLAGS $RSD_CODEC_CFLAGS -c "$RAPTOR_DIR/rsd/rsd_sendq.c" -o "$OUT/rsd_sendq.o"
 $CC $CFLAGS $COMPY_CFLAGS $RSD_CODEC_CFLAGS -c "$RAPTOR_DIR/rsd/rsd_backchannel.c" -o "$OUT/rsd_backchannel.o"
-$CC -o "$OUT/rsd" "$OUT"/rsd_main.o "$OUT"/rsd_server.o "$OUT"/rsd_session.o "$OUT"/rsd_ring_reader.o "$OUT"/rsd_sendq.o "$OUT"/rsd_backchannel.o $LIBS "$COMPY_BUILD/libcompy.a" $MBEDTLS_LIBS -lopus "$HELIX_BUILD/libhelix-aac.a" $LDFLAGS
+$CC -o "$OUT/rsd" "$OUT"/rsd_main.o "$OUT"/rsd_server.o "$OUT"/rsd_session.o "$OUT"/rsd_ring_reader.o "$OUT"/rsd_sendq.o "$OUT"/rsd_backchannel.o $LIBS "$COMPY_BUILD/libcompy.a" $MBEDTLS_LIBS -lopus $FAAD_LIBS $LDFLAGS
 echo "  -> rsd"
 
 echo "=== RIC ==="
@@ -352,8 +365,25 @@ echo "  -> ric"
 echo "=== RMD ==="
 $CC $CFLAGS -c "$RAPTOR_DIR/rmd/rmd_main.c" -o "$OUT/rmd_main.o"
 $CC $CFLAGS -c "$RAPTOR_DIR/rmd/rmd_actions.c" -o "$OUT/rmd_actions.o"
-$CC -o "$OUT/rmd" "$OUT/rmd_main.o" "$OUT/rmd_actions.o" $LIBS $LDFLAGS
+$CC $CFLAGS -c "$RAPTOR_DIR/rmd/rmd_track.c" -o "$OUT/rmd_track.o"
+$CC $CFLAGS -c "$RAPTOR_DIR/rmd/rmd_tracker.c" -o "$OUT/rmd_tracker.o"
+$CC $CFLAGS -c "$RAPTOR_DIR/rmd/rmd_ptz.c" -o "$OUT/rmd_ptz.o"
+$CC -o "$OUT/rmd" "$OUT/rmd_main.o" "$OUT/rmd_actions.o" "$OUT/rmd_track.o" "$OUT/rmd_tracker.o" "$OUT/rmd_ptz.o" $LIBS $LDFLAGS
 echo "  -> rmd"
+
+echo "=== RTD ==="
+$CC $CFLAGS -c "$RAPTOR_DIR/rtd/rtd_main.c" -o "$OUT/rtd_main.o"
+$CC $CFLAGS -c "$RAPTOR_DIR/rtd/rtd_nmea.c" -o "$OUT/rtd_nmea.o"
+$CC $CFLAGS -c "$RAPTOR_DIR/rtd/rtd_accel.c" -o "$OUT/rtd_accel.o"
+$CC $CFLAGS -c "$RAPTOR_DIR/rtd/rtd_sim.c" -o "$OUT/rtd_sim.o"
+$CC -o "$OUT/rtd" "$OUT/rtd_main.o" "$OUT/rtd_nmea.o" "$OUT/rtd_accel.o" "$OUT/rtd_sim.o" $LIBS -lm $LDFLAGS
+echo "  -> rtd"
+$CC $CFLAGS $HAL_CFLAGS -c "$RAPTOR_DIR/rcd/rcd_main.c" -o "$OUT/rcd_main.o"
+$CC $CFLAGS $HAL_CFLAGS -c "$RAPTOR_DIR/rcd/rcd_drv_ethcam.c" -o "$OUT/rcd_drv_ethcam.o"
+$CC $CFLAGS -c "$RAPTOR_DIR/rcd/rcd_ethcam.c" -o "$OUT/rcd_ethcam.o"
+$CC $CFLAGS -c "$RAPTOR_DIR/rcd/rcd_tsmap.c" -o "$OUT/rcd_tsmap.o"
+$CC -o "$OUT/rcd" "$OUT/rcd_main.o" "$OUT/rcd_drv_ethcam.o" "$OUT/rcd_ethcam.o" "$OUT/rcd_tsmap.o" $LIBS $LDFLAGS
+echo "  -> rcd"
 
 echo "=== ROD ==="
 # Compile libschrift's single .c directly into rod — avoids depending on
@@ -384,12 +414,15 @@ echo "  -> rod"
 echo "=== RMR ==="
 $CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_main.c" -o "$OUT/rmr_main.o"
 $CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_mux.c" -o "$OUT/rmr_mux.o"
+$CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_gps.c" -o "$OUT/rmr_gps.o"
+$CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_io.c" -o "$OUT/rmr_io.o"
 $CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_nal.c" -o "$OUT/rmr_nal.o"
 $CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_prebuf.c" -o "$OUT/rmr_prebuf.o"
 $CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_sign.c" -o "$OUT/rmr_sign.o"
 $CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_storage.c" -o "$OUT/rmr_storage.o"
+$CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_streams.c" -o "$OUT/rmr_streams.o"
 $CC $CFLAGS -c "$RAPTOR_DIR/rmr/rmr_timelapse.c" -o "$OUT/rmr_timelapse.o"
-$CC -o "$OUT/rmr" "$OUT"/rmr_main.o "$OUT"/rmr_mux.o "$OUT"/rmr_nal.o "$OUT"/rmr_prebuf.o "$OUT"/rmr_sign.o "$OUT"/rmr_storage.o "$OUT"/rmr_timelapse.o $LIBS $LDFLAGS
+$CC -o "$OUT/rmr" "$OUT"/rmr_main.o "$OUT"/rmr_mux.o "$OUT"/rmr_gps.o "$OUT"/rmr_io.o "$OUT"/rmr_nal.o "$OUT"/rmr_prebuf.o "$OUT"/rmr_sign.o "$OUT"/rmr_storage.o "$OUT"/rmr_streams.o "$OUT"/rmr_timelapse.o $LIBS $LDFLAGS
 echo "  -> rmr"
 
 echo "=== RSP ==="
@@ -433,47 +466,17 @@ $CC $CFLAGS $HAL_CFLAGS -c "$RAPTOR_DIR/rvd/rvd_pipeline.c" -o "$OUT/rvd_pipelin
 $CC $CFLAGS $HAL_CFLAGS -c "$RAPTOR_DIR/rvd/rvd_frame_loop.c" -o "$OUT/rvd_frame_loop.o"
 $CC $CFLAGS $HAL_CFLAGS -c "$RAPTOR_DIR/rvd/rvd_ctrl.c" -o "$OUT/rvd_ctrl.o"
 $CC $CFLAGS $HAL_CFLAGS -c "$RAPTOR_DIR/rvd/rvd_osd.c" -o "$OUT/rvd_osd.o"
+$CC $CFLAGS $HAL_CFLAGS -c "$RAPTOR_DIR/rvd/rvd_osd_pos.c" -o "$OUT/rvd_osd_pos.o"
+$CC $CFLAGS $HAL_CFLAGS -c "$RAPTOR_DIR/rvd/rvd_osd_pool.c" -o "$OUT/rvd_osd_pool.o"
 $CC $CFLAGS $HAL_CFLAGS -c "$RAPTOR_DIR/rvd/rvd_ivs.c" -o "$OUT/rvd_ivs.o"
-$CC -o "$OUT/rvd" "$OUT"/rvd_main.o "$OUT"/rvd_pipeline.o "$OUT"/rvd_frame_loop.o "$OUT"/rvd_ctrl.o "$OUT"/rvd_osd.o "$OUT"/rvd_ivs.o $LIBS_HAL $LDFLAGS
+$CC $CFLAGS $HAL_CFLAGS -c "$RAPTOR_DIR/rvd/rvd_ring_size.c" -o "$OUT/rvd_ring_size.o"
+$CC $CFLAGS $HAL_CFLAGS -c "$RAPTOR_DIR/rvd/rvd_frame_result.c" -o "$OUT/rvd_frame_result.o"
+$CC $CFLAGS $HAL_CFLAGS -c "$RAPTOR_DIR/rvd/rvd_ivs_raw.c" -o "$OUT/rvd_ivs_raw.o"
+$CC -o "$OUT/rvd" "$OUT"/rvd_main.o "$OUT"/rvd_pipeline.o "$OUT"/rvd_frame_loop.o "$OUT"/rvd_ctrl.o "$OUT"/rvd_osd.o "$OUT"/rvd_osd_pos.o "$OUT"/rvd_osd_pool.o "$OUT"/rvd_ivs.o "$OUT"/rvd_ring_size.o "$OUT"/rvd_frame_result.o "$OUT"/rvd_ivs_raw.o $LIBS_HAL $LDFLAGS
 echo "  -> rvd"
 
 echo "=== RAD (mock HAL) ==="
-# Build libfaac from the clone — not packaged in Debian/Ubuntu due to
-# licensing. Needs a minimal config.h (upstream's Makefile/autotools
-# build chain is bypassed; mirrors thingino-firmware's faac.mk).
-FAAC_BUILD="$OUT/faac-build"
-if [ ! -f "$FAAC_BUILD/libfaac.a" ]; then
-    echo "=== libfaac (from clone) ==="
-    mkdir -p "$FAAC_BUILD"
-    printf '%s\n' \
-        '#define PACKAGE "faac"' \
-        '#define PACKAGE_VERSION "1.40.0"' \
-        '#define HAVE_GETOPT_H 1' \
-        '#define HAVE_STDINT_H 1' \
-        '#define HAVE_SYS_TIME_H 1' \
-        '#define HAVE_SYS_TYPES_H 1' \
-        '#define HAVE_STRCASECMP 1' \
-        '#define FAAC_PRECISION_SINGLE 1' \
-        '#define FAAC_SBR_DECIMATION 1' \
-        '#define MAX_CHANNELS 2' \
-        > "$FAAC_BUILD/config.h"
-    # Every libfaac source: the hand list predated the new faac_encoder
-    # API (faac.c) and SBR, and drifted exactly the way the comment
-    # above warns.
-    FAAC_SRCS=$(cd "$FAAC_DIR/libfaac" && ls *.c)
-    # -w silences upstream libfaac warnings (sign-compare, unused-parameter,
-    # missing-field-initializers). Not our code to fix.
-    for f in $FAAC_SRCS; do
-        $CC $CFLAGS -w -DHAVE_CONFIG_H -I"$FAAC_BUILD" \
-            -I"$FAAC_DIR" -I"$FAAC_DIR/include" -fPIC \
-            -c "$FAAC_DIR/libfaac/$f" -o "$FAAC_BUILD/${f%.c}.o"
-    done
-    ar rcs "$FAAC_BUILD/libfaac.a" "$FAAC_BUILD"/*.o
-    echo "  -> libfaac.a"
-fi
-FAAC_CFLAGS="-I$FAAC_DIR/include"
-FAAC_LIBS="$FAAC_BUILD/libfaac.a"
-
+# libfaac was built with libfaad3 in the RSD section above.
 for f in rad_main.c rad_clock.c rad_resync.c rad_codec.c rad_codec_g711.c rad_codec_l16.c rad_codec_aac.c rad_codec_opus.c; do
   $CC $CFLAGS $HAL_CFLAGS $FAAC_CFLAGS -DRAPTOR_AAC -DRAPTOR_OPUS -c "$RAPTOR_DIR/rad/$f" -o "$OUT/${f%.c}.o"
 done
@@ -528,4 +531,4 @@ touch "$OUT/.build-ok"
 
 echo ""
 echo "Done. All binaries in asan-out/"
-ls -1 "$OUT"/rvd "$OUT"/rsd "$OUT"/rad "$OUT"/rhd "$OUT"/rod "$OUT"/ric "$OUT"/rmd "$OUT"/rmr "$OUT"/rwd "$OUT"/rwc "$OUT"/rsp "$OUT"/rsr "$OUT"/raptorctl "$OUT"/ringdump "$OUT"/rac "$OUT"/create_rings 2>/dev/null | while read f; do echo "  $(basename $f)"; done
+ls -1 "$OUT"/rvd "$OUT"/rsd "$OUT"/rad "$OUT"/rhd "$OUT"/rod "$OUT"/ric "$OUT"/rmd "$OUT"/rtd "$OUT"/rcd "$OUT"/rmr "$OUT"/rwd "$OUT"/rwc "$OUT"/rsp "$OUT"/rsr "$OUT"/raptorctl "$OUT"/ringdump "$OUT"/rac "$OUT"/create_rings 2>/dev/null | while read f; do echo "  $(basename $f)"; done

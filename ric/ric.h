@@ -126,6 +126,15 @@ typedef struct {
 	int gpio_irled;	 /* IR LED enable pin (ir850) */
 	int gpio_irled2; /* second IR LED pin (ir940), -1 = none */
 	/*
+	 * IR-cut behind a motor-driver character device instead of pins
+	 * (tmi8152, gc6153): "1" = filter in (day), "0" = out (night).
+	 * "" = none. Takes precedence over gpio_ircut when set.
+	 */
+	char ircut_dev[64];
+	/* "ircut": 999 named a node that did not exist yet (its driver loads
+	 * after raptor): looked for again at every IR-cut drive */
+	bool ircut_dev_wanted;
+	/*
 	 * Inverted drive, single-pin forms only: a dual-pin ircut
 	 * expresses polarity by pin order (first = day, second = night)
 	 * and never needs these. Inversion happens here in userspace;
@@ -134,6 +143,34 @@ typedef struct {
 	bool ircut_active_low;	/* single-pin ircut driven inverted */
 	bool irled_active_low;	/* ir850 bank lights on 0 */
 	bool irled2_active_low; /* ir940 bank lights on 0 */
+
+	/*
+	 * PWM channels on pwmchip0 (-1 = not used), for a bank wired to a
+	 * PWM output instead of a pin: there is nothing to switch, lit is a
+	 * duty cycle. A bank is one or the other; given both by raptor.conf
+	 * the channel is driven and the pin is dropped. The active_low
+	 * flags above describe pins and are not applied to a channel.
+	 */
+	int pwm_irled;			/* ir850 bank's channel */
+	int pwm_irled2;			/* ir940 bank's channel */
+	int pwm_irled_level;		/* ir850 duty when lit, % of the period (1-100) */
+	int pwm_irled2_level;		/* ir940 duty when lit */
+	bool pwm_irled_level_explicit;	/* raptor.conf overrides device metadata */
+	bool pwm_irled2_level_explicit; /* raptor.conf overrides device metadata */
+	int pwm_period_ns;		/* period for both banks */
+
+	/*
+	 * IR level ladder for the ir850 bank when it is a PWM bank:
+	 * brightness steps in percent of the period, ascending. Every
+	 * night starts on the first and climbs while the IR-lit gain stays
+	 * above ir_step_gain. No levels = the one level, pwm_irled_level.
+	 * A GPIO bank has no level to set and ignores both keys.
+	 */
+#define RIC_IR_LEVELS_MAX 8
+	int ir_levels[RIC_IR_LEVELS_MAX];
+	int ir_level_count;
+	int ir_step_gain;
+
 	bool ir850_enabled;
 	bool ir940_enabled;
 	bool ir940_explicit; /* config carries an ir940 key (vs the default) */
@@ -151,6 +188,12 @@ typedef struct {
 	int probe_recheck_sec; /* probe anyway after this long in night with no dip:
 				* IR wash can hide ambient light from every AE
 				* metric (default 0/off; probing disturbs video) */
+	int probe_blind_sec;   /* the same when the night baseline sits at the AE floor
+				* (nothing to dip under) and probe_recheck_sec is 0;
+				* 0 = never (default 300) */
+	int probe_reject_sec;  /* after a probe's day fails, later probes need a
+				* clearly brighter room for this long; 0 = never
+				* (default 7200) */
 
 	/* Gain trigger thresholds (legacy, trigger=gain only) */
 	int night_threshold; /* gain above this → night */
@@ -184,6 +227,33 @@ typedef struct {
 	bool pulse_ms_explicit; /* raptor.conf overrides device metadata */
 } ric_config_t;
 
+/* A bank exists when it has something to drive: a pin or a PWM channel. */
+static inline bool ric_ircut_present(const ric_config_t *c)
+{
+	return c->ircut_dev[0] != '\0' || c->ircut_dev_wanted || c->gpio_ircut >= 0;
+}
+
+static inline bool ric_irled_present(const ric_config_t *c, bool bank940)
+{
+	if (bank940)
+		return c->gpio_irled2 >= 0 || c->pwm_irled2 >= 0;
+	return c->gpio_irled >= 0 || c->pwm_irled >= 0;
+}
+
+/* The IR level ladder runs on the ir850 bank, and only where there is
+ * a level to set: on a PWM channel. */
+static inline bool ric_ir_ladder_on(const ric_config_t *c)
+{
+	return c->ir_level_count > 0 && c->pwm_irled >= 0;
+}
+
+/* What an ambient probe read on one evaluation poll. */
+typedef struct {
+	uint32_t ev, gain, luma;
+	uint64_t gx; /* gain x exposure time: EV's stand-in where it is not reported */
+	bool have_ev, have_gain, have_gx;
+} ric_probe_reading_t;
+
 /* Global state */
 typedef struct {
 	ric_config_t settings;
@@ -202,12 +272,32 @@ typedef struct {
 				       * gain sits pinned at its floor (Wyze V3) */
 	uint32_t night_detect_gain;   /* gain at the moment night was detected */
 
+	/* Some vendor builds stop reporting total_gain once the ISP enters
+	 * night running mode (T41/GC8613: reads 0 in night, nonzero floor in
+	 * day on the same scene). While set, the gain field is treated as
+	 * absent and day exits run on luma plus EV probes. */
+	bool gain_dead;
+	/*
+	 * The AE's gain ceiling, learned: total_gain pinned at its highest
+	 * reading for RIC_CEIL_POLLS polls above RIC_CEIL_FLOOR. A sensor
+	 * whose ceiling is below night_gain (os02n10: 67584 under the 80000
+	 * default) would otherwise never fire the gain trigger. 0 = unknown.
+	 */
+	uint32_t gain_ceiling;
+	uint32_t gain_peak, gain_last;
+	int gain_pinned;
+
 	/* Ratio-triggered day switches are verified once the IR is off:
 	 * a covered lens under IR is optically identical to a bright
 	 * scene, and only the post-switch reading separates them. */
 	bool day_verify_pending;
 	int day_lockout_polls; /* suppress day attempts while > 0 */
 	int day_lockout_next;  /* doubling backoff, 0 = start over */
+	/* A day the night test takes back within RIC_DAY_LOCKOUT_FIRST
+	 * polls failed as surely as one the verification caught: AE can
+	 * still be walking up when the verification samples. */
+	bool day_on_trial;
+	int day_age_polls;
 
 	/* IR-off ambient probe (night, luma trigger): compressed-gain
 	 * sensors floor total_gain in a lit scene long before the day
@@ -218,6 +308,32 @@ typedef struct {
 	int probe_holdoff_polls; /* suppress probes while > 0 */
 	int probe_dip_run;	 /* consecutive dip polls before a probe fires */
 	int probe_recheck_polls; /* countdown to the next interval recheck */
+	int recheck_sec;	 /* interval in force: probe_recheck_sec, or the blind fallback */
+	bool baseline_blind;	 /* the dip threshold is at the AE floor (logged once) */
+	bool probe_is_recheck;	 /* the running probe was the interval recheck */
+	int probe_recheck_scale; /* recheck interval multiplier while a failed
+				  * probe-day's reading binds (1 otherwise) */
+
+	/* What a probe saw, and the probe a failed day came from. On some
+	 * sensors the night table with the IR off and the day table read
+	 * one room far apart (T41: gain 5.9x against 94x under a
+	 * screen's light), so a probe can call day where the day table's
+	 * own test calls night, the same way every time. After such a day
+	 * fails, a probe may switch again only when the room reads clearly
+	 * brighter than that one did, for probe_reject_sec at most. */
+	ric_probe_reading_t probe_seen; /* the running probe's last evaluation poll */
+	bool probe_seen_valid;		/* ...taken by this probe */
+	bool probe_declined;		/* this probe's day was held back by it */
+	bool day_from_probe;		/* this day was a probe's... */
+	ric_probe_reading_t day_probe;	/* ...and what that probe saw */
+	bool probe_reject;		/* a probe's day failed: its reading binds */
+	ric_probe_reading_t probe_reject_at;
+	int probe_reject_polls; /* polls until it stops binding */
+
+	/* IR level ladder: the rung in use (index into ir_levels), and the
+	 * run of polls that found the scene still dark on it. */
+	int ir_level_idx;
+	int ir_step_run;
 
 	/* Baseline settling: gc2053-class AE walks for many seconds after
 	 * the IR lights the scene; the cooldown extends until three
@@ -241,6 +357,8 @@ typedef struct {
 	/* rvd outage accounting, same shape as the ADC run above */
 	int rvd_fail_run;
 	bool rvd_fail_warned;
+	/* an ISP mode request got no answer: re-sent at rvd's next answer */
+	bool isp_mode_unsent;
 
 	/* night_fps found unusable at runtime (rvd backend cannot report
 	 * or set the sensor rate); warned once, feature parked until
@@ -250,6 +368,8 @@ typedef struct {
 	/* One-shot diagnostics: a missing signal is worth saying once, and
 	 * saying every poll instead is how a log stops being read. */
 	bool no_exposure_warned;
+	/* consecutive polls with no readback, up to the warning's threshold */
+	int no_exposure_polls;
 
 	/* Control */
 	rss_ctrl_t *ctrl;
@@ -264,10 +384,16 @@ void ric_gpio_init(ric_state_t *st);
 void ric_set_mode(ric_state_t *st, ric_mode_t mode);
 void ric_trigger_rearm(ric_state_t *st);
 void ric_force_mode(ric_state_t *st, ric_mode_t mode);
-void ric_set_isp_mode(ric_mode_t mode);
+/* 0, or -1 when rvd did not answer (the switch may still be running there) */
+int ric_set_isp_mode(ric_mode_t mode);
 void ric_apply_night_fps(ric_state_t *st, ric_mode_t mode);
 int ric_ircut_drive(ric_state_t *st, ric_mode_t pos);
+
+/* The gain trigger's threshold: night_gain, or just under the learned AE
+ * ceiling when the sensor cannot reach night_gain. */
+uint32_t ric_night_gain(const ric_state_t *st);
 int ric_irled_drive(ric_state_t *st, bool bank940, bool on);
+int ric_irled_manual(ric_state_t *st, bool bank940, bool on);
 void ric_poll_exposure(ric_state_t *st);
 bool ric_adc_start(ric_state_t *st);
 void ric_adc_cleanup(ric_state_t *st);

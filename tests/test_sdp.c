@@ -208,6 +208,36 @@ TEST sdp_candidate_parsing(void)
 	PASS();
 }
 
+TEST sdp_candidates_cannot_aim_the_camera_at_itself(void)
+{
+	const char *sdp = "v=0\r\n"
+			  "a=ice-ufrag:cand\r\n"
+			  "a=ice-pwd:candidatepassword12345678\r\n"
+			  "a=fingerprint:sha-256 AA:BB\r\n"
+			  "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+			  "a=rtpmap:96 H264/90000\r\n"
+			  "a=candidate:1 1 UDP 1 127.0.0.1 4000 typ host\r\n"
+			  "a=candidate:2 1 UDP 1 0.0.0.0 4000 typ host\r\n"
+			  "a=candidate:3 1 UDP 1 224.0.0.251 5353 typ host\r\n"
+			  "a=candidate:4 1 UDP 1 255.255.255.255 4000 typ host\r\n"
+			  "a=candidate:5 1 UDP 1 169.254.1.1 4000 typ host\r\n"
+			  "a=candidate:6 1 UDP 1 ::1 4000 typ host\r\n"
+			  "a=candidate:7 1 UDP 1 fe80::1 4000 typ host\r\n"
+			  "a=candidate:8 1 UDP 1 ff02::fb 5353 typ host\r\n"
+			  "a=candidate:9 1 UDP 1 ::ffff:127.0.0.1 4000 typ host\r\n"
+			  "a=candidate:10 1 UDP 1 ::ffff:10.0.0.1 4000 typ host\r\n"
+			  "a=candidate:11 1 UDP 1 abcd.local 4000 typ host\r\n"
+			  "a=candidate:12 1 UDP 1 10.1.2.3 4000 typ host\r\n"
+			  "a=candidate:13 1 UDP 1 2001:db8::1 4000 typ host\r\n";
+	rwd_sdp_offer_t offer;
+	ASSERT_EQ(0, rwd_sdp_parse_offer(sdp, &offer));
+	ASSERT_EQ(3, offer.candidate_count);
+	ASSERT_STR_EQ("::ffff:10.0.0.1", offer.candidates[0].ip);
+	ASSERT_STR_EQ("10.1.2.3", offer.candidates[1].ip);
+	ASSERT_STR_EQ("2001:db8::1", offer.candidates[2].ip);
+	PASS();
+}
+
 TEST sdp_max_candidates(void)
 {
 	char sdp[4096];
@@ -298,6 +328,70 @@ TEST sdp_invalid_pt_range(void)
 	PASS();
 }
 
+TEST sdp_reject_reasons(void)
+{
+	/* The _r variant must classify each reject cause so rwd can put a
+	 * human-readable reason in the WHIP error body. */
+	rwd_sdp_offer_t offer;
+
+	const char *no_h264 = "v=0\r\n"
+			      "a=ice-ufrag:rsn1\r\n"
+			      "a=ice-pwd:reasonpassword1234567890\r\n"
+			      "a=fingerprint:sha-256 AA:BB\r\n"
+			      "m=video 9 UDP/TLS/RTP/SAVPF 97\r\n"
+			      "a=rtpmap:97 VP8/90000\r\n";
+	ASSERT_EQ(RWD_SDP_ERR_NO_H264, rwd_sdp_parse_offer_r(no_h264, &offer));
+	ASSERT_EQ(RWD_SDP_ERR_NO_H264, rwd_sdp_parse_offer(no_h264, &offer));
+
+	const char *no_fingerprint = "v=0\r\n"
+				     "a=ice-ufrag:rsn2\r\n"
+				     "a=ice-pwd:reasonpassword1234567890\r\n"
+				     "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+				     "a=rtpmap:96 H264/90000\r\n";
+	ASSERT_EQ(RWD_SDP_ERR_NO_FINGERPRINT, rwd_sdp_parse_offer_r(no_fingerprint, &offer));
+
+	const char *no_ice = "v=0\r\n"
+			     "a=ice-pwd:reasonpassword1234567890\r\n"
+			     "a=fingerprint:sha-256 AA:BB\r\n"
+			     "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+			     "a=rtpmap:96 H264/90000\r\n";
+	ASSERT_EQ(RWD_SDP_ERR_ICE_CREDENTIALS, rwd_sdp_parse_offer_r(no_ice, &offer));
+
+	/* No syntax gate in the parser: empty or garbage input falls through to
+	 * the first missing-field check (ICE credentials). */
+	ASSERT_EQ(RWD_SDP_ERR_ICE_CREDENTIALS, rwd_sdp_parse_offer_r("", &offer));
+	ASSERT_EQ(RWD_SDP_ERR_ICE_CREDENTIALS,
+		  rwd_sdp_parse_offer_r("not an sdp at all\r\n", &offer));
+
+	ASSERT_EQ(RWD_SDP_OK, rwd_sdp_parse_offer_r(VALID_SDP, &offer));
+	PASS();
+}
+
+TEST sdp_reject_no_stale_fields(void)
+{
+	/* parse_offer memsets the offer on entry: a rejected parse must never
+	 * leave fields from a previous successful parse behind. Fields the
+	 * rejected offer actually carried stay populated (by design). */
+	rwd_sdp_offer_t offer;
+
+	ASSERT_EQ(RWD_SDP_OK, rwd_sdp_parse_offer_r(VALID_SDP, &offer));
+	ASSERT_EQ(1, offer.has_video);
+
+	const char *no_h264 = "v=0\r\n"
+			      "a=ice-ufrag:zero\r\n"
+			      "a=ice-pwd:zeropassword12345678901\r\n"
+			      "a=fingerprint:sha-256 AA:BB\r\n"
+			      "m=video 9 UDP/TLS/RTP/SAVPF 97\r\n"
+			      "a=rtpmap:97 VP8/90000\r\n";
+	ASSERT_EQ(RWD_SDP_ERR_NO_H264, rwd_sdp_parse_offer_r(no_h264, &offer));
+
+	/* Nothing from the valid offer survives; only this round's fields. */
+	ASSERT_STR_EQ("sha-256 AA:BB", offer.fingerprint);
+	ASSERT_EQ(-1, offer.video_pt);
+	ASSERT_STR_EQ("zero", offer.ice_ufrag);
+	PASS();
+}
+
 SUITE(sdp_suite)
 {
 	RUN_TEST(sdp_valid_offer);
@@ -312,9 +406,12 @@ SUITE(sdp_suite)
 	RUN_TEST(sdp_no_crlf);
 	RUN_TEST(sdp_long_line);
 	RUN_TEST(sdp_candidate_parsing);
+	RUN_TEST(sdp_candidates_cannot_aim_the_camera_at_itself);
 	RUN_TEST(sdp_max_candidates);
 	RUN_TEST(sdp_extmap_sdes_mid);
 	RUN_TEST(sdp_multiple_video_codecs);
 	RUN_TEST(sdp_case_insensitive_codec);
 	RUN_TEST(sdp_invalid_pt_range);
+	RUN_TEST(sdp_reject_reasons);
+	RUN_TEST(sdp_reject_no_stale_fields);
 }

@@ -34,9 +34,8 @@
 
 #include "rvd.h"
 
-#define STREAM_ISP_OSD(st, s) ((st)->use_isp_osd && (st)->streams[s].fs_chn % 3 == 0)
-
-#define OSD_MARGIN	      10
+#define STREAM_ISP_OSD(st, s)                                                                      \
+	((st)->use_isp_osd && (st)->streams[s].fs_chn % RVD_FS_PER_SENSOR == 0)
 
 /*
  * Resolve position for an element. Lookup chain:
@@ -59,69 +58,6 @@ static const char *resolve_position(rss_config_t *cfg, int s, const char *name)
 		return pos;
 
 	return "top_left";
-}
-
-void rvd_osd_calc_position(int stream_w, int stream_h, int region_w, int region_h,
-			   const char *pos_str, int *out_x, int *out_y)
-{
-	if (pos_str) {
-		int x, y;
-		if (sscanf(pos_str, "%d,%d", &x, &y) == 2) {
-			*out_x = x;
-			*out_y = y;
-			goto clamp;
-		}
-	}
-
-	const char *p = pos_str ? pos_str : "top_left";
-
-	if (strcmp(p, "top_left") == 0) {
-		*out_x = OSD_MARGIN;
-		*out_y = OSD_MARGIN;
-	} else if (strcmp(p, "top_center") == 0) {
-		*out_x = (stream_w - region_w) / 2;
-		*out_y = OSD_MARGIN;
-	} else if (strcmp(p, "top_right") == 0) {
-		*out_x = stream_w - region_w - OSD_MARGIN;
-		*out_y = OSD_MARGIN;
-	} else if (strcmp(p, "bottom_left") == 0) {
-		*out_x = OSD_MARGIN;
-		*out_y = stream_h - region_h - OSD_MARGIN;
-	} else if (strcmp(p, "bottom_center") == 0) {
-		*out_x = (stream_w - region_w) / 2;
-		*out_y = stream_h - region_h - OSD_MARGIN;
-	} else if (strcmp(p, "bottom_right") == 0) {
-		*out_x = stream_w - region_w - OSD_MARGIN;
-		*out_y = stream_h - region_h - OSD_MARGIN;
-	} else if (strcmp(p, "left_center") == 0) {
-		*out_x = OSD_MARGIN;
-		*out_y = (stream_h - region_h) / 2;
-	} else if (strcmp(p, "right_center") == 0) {
-		*out_x = stream_w - region_w - OSD_MARGIN;
-		*out_y = (stream_h - region_h) / 2;
-	} else if (strcmp(p, "center") == 0) {
-		*out_x = (stream_w - region_w) / 2;
-		*out_y = (stream_h - region_h) / 2;
-	} else {
-		*out_x = OSD_MARGIN;
-		*out_y = OSD_MARGIN;
-	}
-
-clamp:
-	if (*out_x < OSD_MARGIN)
-		*out_x = OSD_MARGIN;
-	if (*out_y < OSD_MARGIN)
-		*out_y = OSD_MARGIN;
-	if (*out_x + region_w > stream_w - OSD_MARGIN)
-		*out_x = stream_w - region_w - OSD_MARGIN;
-	if (*out_y + region_h > stream_h - OSD_MARGIN)
-		*out_y = stream_h - region_h - OSD_MARGIN;
-	if (*out_x < OSD_MARGIN)
-		*out_x = OSD_MARGIN;
-	if (*out_y < OSD_MARGIN)
-		*out_y = OSD_MARGIN;
-	*out_x &= ~1;
-	*out_y &= ~1;
 }
 
 /* ── Region lookup ── */
@@ -276,6 +212,10 @@ static bool probe_shm_dims(int s, const char *name, uint32_t *out_w, uint32_t *o
  */
 static bool stream_osd_enabled(rvd_state_t *st, int s)
 {
+	/* No OSD group (extra streams by default): nothing may create
+	 * regions on it, whatever the config says. */
+	if (st->streams[s].no_osd)
+		return false;
 	return rss_config_get_bool(st->cfg, st->streams[s].cfg_sect, "osd_enabled", true);
 }
 
@@ -461,7 +401,7 @@ static void push_region(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 			.bitmap_data = reg->local_buf,
 			.bitmap_fmt = RSS_PIXFMT_BGRA,
 		};
-		int chx = st->streams[s].fs_chn % 3;
+		int chx = st->streams[s].fs_chn % RVD_FS_PER_SENSOR;
 		RSS_HAL_CALL(st->ops, isp_osd_set_region_attr, st->hal_ctx, sensor, reg->hal_handle,
 			     chx, &attr);
 	} else {
@@ -560,7 +500,7 @@ static void try_open_shm(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 				};
 				if (STREAM_ISP_OSD(st, s)) {
 					int sensor = st->streams[s].sensor_idx;
-					int chx = st->streams[s].fs_chn % 3;
+					int chx = st->streams[s].fs_chn % RVD_FS_PER_SENSOR;
 					RSS_HAL_CALL(st->ops, isp_osd_set_region_attr, st->hal_ctx,
 						     sensor, reg->hal_handle, chx, &attr);
 				} else {
@@ -593,7 +533,7 @@ static void try_open_shm(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 	if (!reg->shown && strcmp(reg->name, "privacy") == 0 && !st->privacy[s])
 		return;
 
-	if (!reg->shown) {
+	if (!reg->shown && !reg->want_hidden) {
 		if (STREAM_ISP_OSD(st, s)) {
 			int sensor = st->streams[s].sensor_idx;
 			int stream_w = st->streams[s].enc_cfg.width;
@@ -611,7 +551,7 @@ static void try_open_shm(rvd_state_t *st, int s, rvd_osd_region_t *reg)
 				.bitmap_data = reg->local_buf,
 				.bitmap_fmt = RSS_PIXFMT_BGRA,
 			};
-			int chx = st->streams[s].fs_chn % 3;
+			int chx = st->streams[s].fs_chn % RVD_FS_PER_SENSOR;
 			RSS_HAL_CALL(st->ops, isp_osd_set_region_attr, st->hal_ctx, sensor,
 				     reg->hal_handle, chx, &attr);
 			RSS_HAL_CALL(st->ops, isp_osd_show_region, st->hal_ctx, sensor,
@@ -825,7 +765,7 @@ push_updates:
 			if (!reg->shown && strcmp(reg->name, "privacy") == 0 && !st->privacy[s])
 				continue;
 
-			if (!reg->shown) {
+			if (!reg->shown && !reg->want_hidden) {
 				if (STREAM_ISP_OSD(st, s)) {
 					int sensor = st->streams[s].sensor_idx;
 					int stream_w = st->streams[s].enc_cfg.width;
@@ -844,7 +784,7 @@ push_updates:
 						.bitmap_data = reg->local_buf,
 						.bitmap_fmt = RSS_PIXFMT_BGRA,
 					};
-					int chx = st->streams[s].fs_chn % 3;
+					int chx = st->streams[s].fs_chn % RVD_FS_PER_SENSOR;
 					RSS_HAL_CALL(st->ops, isp_osd_set_region_attr, st->hal_ctx,
 						     sensor, reg->hal_handle, chx, &attr);
 					RSS_HAL_CALL(st->ops, isp_osd_show_region, st->hal_ctx,
@@ -874,7 +814,7 @@ static void set_privacy_stream(rvd_state_t *st, int s, bool enable)
 
 	if (STREAM_ISP_OSD(st, s)) {
 		int sensor = st->streams[s].sensor_idx;
-		int chx = st->streams[s].fs_chn % 3;
+		int chx = st->streams[s].fs_chn % RVD_FS_PER_SENSOR;
 		int stream_w = st->streams[s].enc_cfg.width;
 		int stream_h = st->streams[s].enc_cfg.height;
 		uint32_t pcol = (uint32_t)strtoul(
@@ -904,7 +844,7 @@ static void set_privacy_stream(rvd_state_t *st, int s, bool enable)
 		}
 	}
 
-	st->privacy[s] = enable;
+	__atomic_store_n(&st->privacy[s], enable, __ATOMIC_RELAXED);
 }
 
 void rvd_osd_set_privacy(rvd_state_t *st, bool enable, int stream)
@@ -959,7 +899,7 @@ void *rvd_osd_thread(void *arg)
 					.bitmap_data = reg->local_buf,
 					.bitmap_fmt = RSS_PIXFMT_BGRA,
 				};
-				int chx = st->streams[s].fs_chn % 3;
+				int chx = st->streams[s].fs_chn % RVD_FS_PER_SENSOR;
 				RSS_HAL_CALL(st->ops, isp_osd_set_region_attr, st->hal_ctx, sensor,
 					     reg->hal_handle, chx, &attr);
 				RSS_HAL_CALL(st->ops, isp_osd_show_region, st->hal_ctx, sensor,
@@ -1024,7 +964,7 @@ void rvd_osd_deinit_stream(rvd_state_t *st, int s)
 
 	if (STREAM_ISP_OSD(st, s) && st->privacy[s]) {
 		int sensor = st->streams[s].sensor_idx;
-		int chx = st->streams[s].fs_chn % 3;
+		int chx = st->streams[s].fs_chn % RVD_FS_PER_SENSOR;
 		RSS_HAL_CALL(st->ops, isp_osd_set_mask, st->hal_ctx, sensor, chx, 0, 0, 0, 0, 0, 0,
 			     0);
 	}

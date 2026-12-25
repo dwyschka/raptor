@@ -18,6 +18,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <ctype.h>
 #include <poll.h>
 #include <netdb.h>
 #include <sys/socket.h>
@@ -31,6 +32,9 @@
 #include <mbedtls/x509_crt.h>
 
 #include "rwd.h"
+#include "rwd_wt_proto.h"
+
+#define WT_MIN_KEY_LEN 8
 
 /* ── TLS WebSocket state ── */
 
@@ -144,17 +148,21 @@ static int wt_tls_connect(wt_tls_t *tls, const char *host, const char *port, boo
 	if (ret != 0)
 		goto fail;
 
-	/* Try to load system CA bundle for tracker cert verification.
-	 * If unavailable or tls_verify is disabled, fall back to no verification
-	 * (DTLS-SRTP still secures the media path regardless). */
-	if (tls_verify &&
-	    mbedtls_x509_crt_parse_file(&tls->ca_cert, "/etc/ssl/certs/ca-certificates.crt") >= 0) {
+	/* tls_verify = false is the operator's explicit choice. Anything else
+	 * must verify: a missing CA bundle fails the connection rather than
+	 * quietly trusting whoever answers, since the tracker sees every offer. */
+	if (tls_verify) {
+		if (mbedtls_x509_crt_parse_file(&tls->ca_cert,
+						"/etc/ssl/certs/ca-certificates.crt") < 0) {
+			RSS_ERROR(
+				"webtorrent: CA bundle not found, refusing unverified tracker TLS "
+				"(set tls_verify = false to override)");
+			goto fail;
+		}
 		mbedtls_ssl_conf_ca_chain(&tls->conf, &tls->ca_cert, NULL);
 		mbedtls_ssl_conf_authmode(&tls->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
 		tls->has_ca = true;
 	} else {
-		if (tls_verify)
-			RSS_WARN("webtorrent: CA bundle not found, TLS verify disabled");
 		mbedtls_ssl_conf_authmode(&tls->conf, MBEDTLS_SSL_VERIFY_NONE);
 	}
 	mbedtls_ssl_conf_rng(&tls->conf, mbedtls_ctr_drbg_random, &tls->ctr_drbg);
@@ -553,39 +561,19 @@ int rwd_stun_discover_srflx(int udp_fd, const char *server, int port, char *ip_o
 	return -1;
 }
 
-/* ── info_hash computation ── */
+/* ── Tracker identifiers ── */
 
-/* Base64 encode (no padding variant not needed — standard base64 with padding) */
-static size_t b64_encode(const uint8_t *in, size_t in_len, char *out, size_t out_size)
+/* info_hash: SHA-256("raptor:" + key) cut to 20 bytes, as BEP 52 does for a
+ * v2 info hash in 20-byte fields, sent as a binary string. */
+static void compute_info_hash(const char *share_key, char *out, size_t out_size)
 {
-	static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-	size_t j = 0;
-	for (size_t i = 0; i < in_len && j + 4 < out_size; i += 3) {
-		uint32_t v = (uint32_t)in[i] << 16;
-		if (i + 1 < in_len)
-			v |= (uint32_t)in[i + 1] << 8;
-		if (i + 2 < in_len)
-			v |= in[i + 2];
-		out[j++] = t[(v >> 18) & 0x3F];
-		out[j++] = t[(v >> 12) & 0x3F];
-		out[j++] = (i + 1 < in_len) ? t[(v >> 6) & 0x3F] : '=';
-		out[j++] = (i + 2 < in_len) ? t[v & 0x3F] : '=';
-	}
-	out[j] = '\0';
-	return j;
-}
-
-/* info_hash = base64(SHA-256("raptor:" + key)) */
-static void compute_info_hash(const char *share_key, char *b64_out)
-{
-	char input[128]; /* "raptor:" (7) + share_key (up to 36 with prefix) + null */
+	char input[128]; /* "raptor:" (7) + share_key (up to 31) + null */
 	snprintf(input, sizeof(input), "raptor:%s", share_key);
 
 	uint8_t hash[32];
 	const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
 	mbedtls_md(md, (const uint8_t *)input, strlen(input), hash);
-
-	b64_encode(hash, 32, b64_out, 48);
+	wt_bin_json_literal(hash, WT_ID_LEN, out, out_size);
 }
 
 static void generate_random_id(char *out, size_t len)
@@ -631,7 +619,7 @@ static int wt_announce(wt_tls_t *tls, const char *info_hash, const char *peer_id
 	if (!msg)
 		return -1;
 	cJSON_AddStringToObject(msg, "action", "announce");
-	cJSON_AddStringToObject(msg, "info_hash", info_hash);
+	cJSON_AddRawToObject(msg, "info_hash", info_hash);
 	cJSON_AddStringToObject(msg, "peer_id", peer_id);
 	cJSON_AddNumberToObject(msg, "numwant", 0);
 	cJSON_AddNumberToObject(msg, "uploaded", 0);
@@ -641,22 +629,96 @@ static int wt_announce(wt_tls_t *tls, const char *info_hash, const char *peer_id
 	return wt_send_json(tls, msg);
 }
 
-static int wt_send_answer(wt_tls_t *tls, const char *info_hash, const char *peer_id,
-			  const char *to_peer_id, const char *offer_id, const char *sdp_answer)
+/* ── Offer authentication ──
+ *
+ * The tracker (a third party) relays offers and cannot be told apart from an
+ * impostor, and the room name is a hash of the key, so a valid offer has to
+ * prove knowledge of the share key itself. Trackers pass on only an offer's
+ * type and sdp, so the proof is an SDP line, a=x-raptor-auth:<hex>, the
+ * HMAC-SHA256 keyed with the share key over
+ * "offer\n" + hex(offer_id) + "\n" + the SDP without that line.
+ * The camera signs its answer the same way with "answer", so the viewer can
+ * check it is talking to the camera. The viewer picks the stream with
+ * a=x-raptor-stream:<n>, covered by the tag. */
+
+#define WT_AUTH_HEX    64
+#define WT_SEEN_OFFERS 16
+
+static void wt_auth_tag(const char *share_key, const char *dir, const char *offer_hex,
+			const char *sdp, char out[WT_AUTH_HEX + 1])
 {
+	uint8_t mac[32];
+	mbedtls_md_context_t md;
+
+	mbedtls_md_init(&md);
+	mbedtls_md_setup(&md, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1);
+	mbedtls_md_hmac_starts(&md, (const uint8_t *)share_key, strlen(share_key));
+	mbedtls_md_hmac_update(&md, (const uint8_t *)dir, strlen(dir));
+	mbedtls_md_hmac_update(&md, (const uint8_t *)"\n", 1);
+	mbedtls_md_hmac_update(&md, (const uint8_t *)offer_hex, strlen(offer_hex));
+	mbedtls_md_hmac_update(&md, (const uint8_t *)"\n", 1);
+	mbedtls_md_hmac_update(&md, (const uint8_t *)sdp, strlen(sdp));
+	mbedtls_md_hmac_finish(&md, mac);
+	mbedtls_md_free(&md);
+	for (int i = 0; i < 32; i++)
+		snprintf(out + i * 2, 3, "%02x", mac[i]);
+}
+
+static bool wt_auth_ok(const char *share_key, const char *offer_hex, const char *sdp,
+		       const char *got)
+{
+	char want[WT_AUTH_HEX + 1];
+	unsigned diff = 0;
+
+	if (!got || strlen(got) != WT_AUTH_HEX)
+		return false;
+	wt_auth_tag(share_key, "offer", offer_hex, sdp, want);
+	for (int i = 0; i < WT_AUTH_HEX; i++)
+		diff |= (unsigned char)(want[i] ^ tolower((unsigned char)got[i]));
+	return diff == 0;
+}
+
+/* An offer replayed by the tracker would pass the HMAC; refuse an offer_id
+ * already answered. Single thread (the tracker loop) touches this. */
+static bool wt_offer_seen(const char *offer_id)
+{
+	static char seen[WT_SEEN_OFFERS][2 * WT_ID_LEN + 1];
+	static int next;
+
+	for (int i = 0; i < WT_SEEN_OFFERS; i++)
+		if (strcmp(seen[i], offer_id) == 0)
+			return true;
+	rss_strlcpy(seen[next], offer_id, sizeof(seen[next]));
+	next = (next + 1) % WT_SEEN_OFFERS;
+	return false;
+}
+
+/* sdp_answer is RWD_SDP_BUF_SIZE bytes: the auth line is appended in place.
+ * info_hash, to_peer_id and offer_id are JSON literals (wt_bin_json_literal). */
+static int wt_send_answer(wt_tls_t *tls, const char *share_key, const char *info_hash,
+			  const char *peer_id, const char *to_peer_id, const char *offer_id,
+			  const char *offer_hex, char *sdp_answer)
+{
+	char tag[WT_AUTH_HEX + 1];
+	wt_auth_tag(share_key, "answer", offer_hex, sdp_answer, tag);
+	size_t len = strlen(sdp_answer);
+	if (snprintf(sdp_answer + len, RWD_SDP_BUF_SIZE - len, "a=x-raptor-auth:%s\r\n", tag) >=
+	    (int)(RWD_SDP_BUF_SIZE - len))
+		return -1;
+
 	cJSON *msg = cJSON_CreateObject();
 	if (!msg)
 		return -1;
 	cJSON_AddStringToObject(msg, "action", "announce");
-	cJSON_AddStringToObject(msg, "info_hash", info_hash);
+	cJSON_AddRawToObject(msg, "info_hash", info_hash);
 	cJSON_AddStringToObject(msg, "peer_id", peer_id);
-	cJSON_AddStringToObject(msg, "to_peer_id", to_peer_id);
+	cJSON_AddRawToObject(msg, "to_peer_id", to_peer_id);
 	cJSON *answer = cJSON_AddObjectToObject(msg, "answer");
 	if (answer) {
 		cJSON_AddStringToObject(answer, "type", "answer");
 		cJSON_AddStringToObject(answer, "sdp", sdp_answer);
 	}
-	cJSON_AddStringToObject(msg, "offer_id", offer_id);
+	cJSON_AddRawToObject(msg, "offer_id", offer_id);
 	return wt_send_json(tls, msg);
 }
 
@@ -672,14 +734,16 @@ static void handle_tracker_offer(rwd_webtorrent_t *wt, wt_tls_t *tls, const char
 		return;
 	}
 
-	const char *viewer_peer_id = "";
-	const char *offer_id_str = "";
-	cJSON *pid = cJSON_GetObjectItem(root, "peer_id");
-	if (cJSON_IsString(pid))
-		viewer_peer_id = pid->valuestring;
-	cJSON *oid = cJSON_GetObjectItem(root, "offer_id");
-	if (cJSON_IsString(oid))
-		offer_id_str = oid->valuestring;
+	/* The ids come from the text: cJSON's strings end at a \u0000 */
+	uint8_t pid_bin[64];
+	int pid_len = wt_json_get_bin(json, "peer_id", pid_bin, sizeof(pid_bin));
+	if (pid_len <= 0) {
+		RSS_WARN("webtorrent: offer rejected, peer_id is not a binary string");
+		cJSON_Delete(root);
+		return;
+	}
+	char viewer_peer_id[sizeof(pid_bin) * 6 + 3];
+	wt_bin_json_literal(pid_bin, (size_t)pid_len, viewer_peer_id, sizeof(viewer_peer_id));
 
 	cJSON *offer_obj = cJSON_GetObjectItem(root, "offer");
 	if (!offer_obj) {
@@ -693,34 +757,69 @@ static void handle_tracker_offer(rwd_webtorrent_t *wt, wt_tls_t *tls, const char
 		cJSON_Delete(root);
 		return;
 	}
-	const char *sdp = sdp_item->valuestring;
+	uint8_t oid_bin[WT_ID_LEN];
+	char offer_hex[2 * WT_ID_LEN + 1];
+	char offer_id_str[WT_ID_JSON_MAX];
+	if (wt_json_get_bin(json, "offer_id", oid_bin, WT_ID_LEN) != WT_ID_LEN) {
+		RSS_WARN("webtorrent: offer rejected, offer_id is not a 20-byte binary string");
+		cJSON_Delete(root);
+		return;
+	}
+	for (int i = 0; i < WT_ID_LEN; i++)
+		snprintf(offer_hex + i * 2, 3, "%02x", oid_bin[i]);
+	wt_bin_json_literal(oid_bin, WT_ID_LEN, offer_id_str, sizeof(offer_id_str));
 
-	/* Parse stream index from offer_id: "sN_..." where N is 0 or 1 */
+	/* Our own copy: the auth and stream lines come out before it is parsed */
+	char *sdp = strdup(sdp_item->valuestring);
+	if (!sdp) {
+		cJSON_Delete(root);
+		return;
+	}
+	char auth[WT_AUTH_HEX + 1];
+	if (!wt_sdp_take_attr(sdp, "x-raptor-auth", auth, sizeof(auth)) ||
+	    !wt_auth_ok(wt->share_key, offer_hex, sdp, auth)) {
+		RSS_WARN("webtorrent: offer rejected, not authenticated with the share key");
+		free(sdp);
+		cJSON_Delete(root);
+		return;
+	}
+	if (wt_offer_seen(offer_hex)) {
+		RSS_WARN("webtorrent: offer rejected, offer_id already used");
+		free(sdp);
+		cJSON_Delete(root);
+		return;
+	}
+
 	int stream_idx = 0;
-	if (offer_id_str[0] == 's' && (offer_id_str[1] == '0' || offer_id_str[1] == '1') &&
-	    offer_id_str[2] == '_')
-		stream_idx = offer_id_str[1] - '0';
+	char stream[4];
+	if (wt_sdp_take_attr(sdp, "x-raptor-stream", stream, sizeof(stream)) && stream[0] >= '0' &&
+	    stream[0] < '0' + RWD_STREAM_COUNT && !stream[1])
+		stream_idx = stream[0] - '0';
 
-	RSS_DEBUG("webtorrent: offer from peer %.16s... (stream %d)", viewer_peer_id, stream_idx);
+	RSS_DEBUG("webtorrent: offer %.16s... (stream %d)", offer_hex, stream_idx);
 
 	char *sdp_answer = malloc(RWD_SDP_BUF_SIZE);
 	if (!sdp_answer) {
 		RSS_ERROR("webtorrent: OOM in handle_tracker_offer");
+		free(sdp);
 		cJSON_Delete(root);
 		return;
 	}
 	sdp_answer[0] = '\0';
 
-	rwd_client_t *c = rwd_client_from_offer(srv, sdp, stream_idx, sdp_answer, RWD_SDP_BUF_SIZE);
-	if (!c) {
+	char session_id[RWD_SESSION_ID_LEN * 2 + 1];
+	if (!rwd_client_from_offer(srv, sdp, stream_idx, sdp_answer, RWD_SDP_BUF_SIZE, NULL,
+				   session_id)) {
 		RSS_WARN("webtorrent: failed to create client from offer");
 		free(sdp_answer);
+		free(sdp);
 		cJSON_Delete(root);
 		return;
 	}
+	free(sdp);
 
-	if (wt_send_answer(tls, wt->info_hash, wt->peer_id, viewer_peer_id, offer_id_str,
-			   sdp_answer) != 0) {
+	if (wt_send_answer(tls, wt->share_key, wt->info_hash, wt->peer_id, viewer_peer_id,
+			   offer_id_str, offer_hex, sdp_answer) != 0) {
 		RSS_ERROR("webtorrent: failed to send answer");
 		free(sdp_answer);
 		cJSON_Delete(root);
@@ -728,11 +827,10 @@ static void handle_tracker_offer(rwd_webtorrent_t *wt, wt_tls_t *tls, const char
 	}
 
 	/* NAT hole punch: send ICE checks to browser's candidates */
-	for (int i = 0; i < c->offer.candidate_count; i++)
-		rwd_ice_send_check(srv, c, c->offer.candidates[i].ip, c->offer.candidates[i].port);
+	int punched = rwd_session_punch(srv, session_id);
 
-	RSS_DEBUG("webtorrent: answer sent (session %s, %d candidates punched)", c->session_id,
-		  c->offer.candidate_count);
+	RSS_DEBUG("webtorrent: answer sent (session %s, %d candidates punched)", session_id,
+		  punched);
 
 	free(sdp_answer);
 	cJSON_Delete(root);
@@ -805,7 +903,8 @@ static void *webtorrent_thread(void *arg)
 		wt_tls_t tls;
 		if (wt_tls_connect(&tls, host, port, wt->tls_verify) != 0) {
 			RSS_WARN("webtorrent: connection failed, retry in %ds", backoff);
-			for (int i = 0; i < backoff && wt->running && rss_running(srv->running); i++)
+			for (int i = 0; i < backoff && wt->running && rss_running(srv->running);
+			     i++)
 				sleep(1);
 			if (backoff < 30)
 				backoff *= 2;
@@ -815,7 +914,8 @@ static void *webtorrent_thread(void *arg)
 		if (ws_upgrade(&tls, host, path) != 0) {
 			RSS_WARN("webtorrent: WebSocket upgrade failed");
 			wt_tls_close(&tls);
-			for (int i = 0; i < backoff && wt->running && rss_running(srv->running); i++)
+			for (int i = 0; i < backoff && wt->running && rss_running(srv->running);
+			     i++)
 				sleep(1);
 			if (backoff < 30)
 				backoff *= 2;
@@ -881,8 +981,9 @@ int rwd_webtorrent_start(rwd_webtorrent_t *wt, rwd_server_t *srv)
 	const char *cfg_key = rss_config_get_str(srv->cfg, "webtorrent", "share_key", "");
 	if (cfg_key[0]) {
 		size_t klen = strlen(cfg_key);
-		if (klen < 4) {
-			RSS_ERROR("webtorrent: share_key must be at least 4 characters");
+		if (klen < WT_MIN_KEY_LEN) {
+			RSS_ERROR("webtorrent: share_key must be at least %d characters",
+				  WT_MIN_KEY_LEN);
 			return -1;
 		}
 		if (klen > sizeof(wt->share_key) - 6) { /* 4 prefix + '_' + null */
@@ -903,12 +1004,11 @@ int rwd_webtorrent_start(rwd_webtorrent_t *wt, rwd_server_t *srv)
 	} else {
 		generate_random_id(wt->share_key, sizeof(wt->share_key));
 	}
-	compute_info_hash(wt->share_key, wt->info_hash);
+	compute_info_hash(wt->share_key, wt->info_hash, sizeof(wt->info_hash));
 
-	uint8_t pid[20];
-	rwd_random_bytes(pid, sizeof(pid));
-	for (int i = 0; i < 20; i++)
-		snprintf(wt->peer_id + i * 2, 3, "%02x", pid[i]);
+	/* Azureus-style client tag, then 12 random characters: 20 bytes */
+	memcpy(wt->peer_id, "-RP0001-", 8);
+	generate_random_id(wt->peer_id + 8, WT_ID_LEN - 8 + 1);
 
 	/* Discover server-reflexive address via STUN (before threads start) */
 	if (rwd_stun_discover_srflx(srv->udp_fd, wt->stun_server, wt->stun_port, srv->srflx_ip,
@@ -936,7 +1036,7 @@ void rwd_webtorrent_stop(rwd_webtorrent_t *wt)
 void rwd_webtorrent_rotate_key(rwd_webtorrent_t *wt)
 {
 	generate_random_id(wt->share_key, sizeof(wt->share_key));
-	compute_info_hash(wt->share_key, wt->info_hash);
+	compute_info_hash(wt->share_key, wt->info_hash, sizeof(wt->info_hash));
 	RSS_INFO("webtorrent: key rotated, new URL: %s#key=%s", wt->viewer_base_url, wt->share_key);
 }
 
