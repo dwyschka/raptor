@@ -14,6 +14,7 @@
 #include <rss_ipc.h>
 #include <rss_common.h>
 
+#include "rwd_rtx.h"
 #include "rwd_sendq.h"
 
 #include <pthread.h>
@@ -173,6 +174,7 @@ struct rwd_client {
 	Compy_RtpTransport *rtp_video;
 	Compy_RtpTransport *rtp_audio;
 	Compy_NalTransport *nal_video;
+	rwd_rtx_t *rtx_video; /* sent packets, repeated on NACK (may be NULL) */
 	Compy_Rtcp *rtcp_video;
 	Compy_Rtcp *rtcp_audio;
 	int64_t last_rtcp_video;

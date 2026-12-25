@@ -44,6 +44,7 @@ typedef struct {
 	uint32_t backpressure_events;
 	int64_t last_backpressure_log_us;
 	rwd_pacer_t pacer;
+	rwd_rtx_t *rtx; /* borrowed from the client, NULL = keep nothing */
 } RwdUdpSender;
 
 declImpl(Compy_Transport, RwdUdpSender);
@@ -59,6 +60,10 @@ static int RwdUdpSender_transmit(VSelf, Compy_IoVecSlice bufs)
 	};
 	bool waited = false;
 	int64_t deadline_us = 0;
+
+	/* Before sending: a packet the queue refuses is reported missing too. */
+	if (self->rtx)
+		rwd_rtx_store(self->rtx, bufs.ptr, bufs.len);
 
 	if (self->pacer.rate_bps) {
 		uint64_t packet_bytes = 48; /* UDP + worst-case IPv6 headers */
@@ -153,7 +158,7 @@ impl(Compy_Transport, RwdUdpSender);
 
 static Compy_Transport rwd_transport_sendto_paced(int fd, const struct sockaddr_storage *addr,
 						  socklen_t addr_len, uint32_t pacing_bps,
-						  uint32_t burst_bytes)
+						  uint32_t burst_bytes, rwd_rtx_t *rtx)
 {
 	RwdUdpSender *s = calloc(1, sizeof(*s));
 	if (!s) {
@@ -164,6 +169,7 @@ static Compy_Transport rwd_transport_sendto_paced(int fd, const struct sockaddr_
 	s->fd = fd;
 	memcpy(&s->addr, addr, addr_len);
 	s->addr_len = addr_len;
+	s->rtx = rtx;
 	rwd_pacer_init(&s->pacer, pacing_bps, burst_bytes, rss_timestamp_us());
 	return DYN(RwdUdpSender, Compy_Transport, s);
 }
@@ -171,7 +177,7 @@ static Compy_Transport rwd_transport_sendto_paced(int fd, const struct sockaddr_
 Compy_Transport rwd_transport_sendto(int fd, const struct sockaddr_storage *addr,
 				     socklen_t addr_len)
 {
-	return rwd_transport_sendto_paced(fd, addr, addr_len, 0, 0);
+	return rwd_transport_sendto_paced(fd, addr, addr_len, 0, 0, NULL);
 }
 
 /* ── Backchannel audio receiver (browser mic → speaker ring) ── */
@@ -323,8 +329,12 @@ int rwd_media_setup(rwd_client_t *c)
 
 	/* Video: UDP → SRTP → RTP → NAL */
 	uint32_t pacing_bps = rwd_video_pacing_rate(c);
-	Compy_Transport udp_v = rwd_transport_sendto_paced(
-		srv->udp_fd, &c->addr, c->addr_len, pacing_bps, RWD_VIDEO_PACING_BURST_BYTES);
+	c->rtx_video = rwd_rtx_new();
+	if (!c->rtx_video)
+		RSS_WARN("media: no memory for retransmissions, continuing without");
+	Compy_Transport udp_v =
+		rwd_transport_sendto_paced(srv->udp_fd, &c->addr, c->addr_len, pacing_bps,
+					   RWD_VIDEO_PACING_BURST_BYTES, c->rtx_video);
 	if (!udp_v.self) {
 		RSS_ERROR("media: failed to create video UDP transport");
 		return -1;
@@ -486,6 +496,9 @@ void rwd_media_teardown(rwd_client_t *c)
 	c->rtcp_video = NULL;
 	c->rtcp_audio = NULL;
 	memset(&c->srtp_video, 0, sizeof(c->srtp_video));
+	/* After the video chain, whose UDP sender borrows it. */
+	rwd_rtx_free(c->rtx_video);
+	c->rtx_video = NULL;
 	memset(&c->srtp_audio, 0, sizeof(c->srtp_audio));
 
 	if (c->backchannel) {
@@ -513,6 +526,15 @@ void rwd_media_teardown(rwd_client_t *c)
 
 /* ── Feed incoming SRTP/SRTCP to backchannel receiver ── */
 
+static void rwd_rtx_send(void *arg, const uint8_t *data, size_t len)
+{
+	rwd_client_t *c = arg;
+
+	/* Best effort: the receiver asks again if this one is lost as well. */
+	(void)sendto(c->server->udp_fd, data, len, MSG_DONTWAIT,
+		     (const struct sockaddr *)&c->addr, c->addr_len);
+}
+
 void rwd_media_feed_rtp(rwd_client_t *c, uint8_t *data, size_t len)
 {
 	if (!c->srtp_recv || !c->backchannel)
@@ -527,8 +549,12 @@ void rwd_media_feed_rtp(rwd_client_t *c, uint8_t *data, size_t len)
 	 * without marker, 224-255 with marker). */
 	uint8_t ptype = data[1];
 	if (ptype >= 200 && ptype <= 209) {
-		if (compy_srtcp_recv_unprotect(c->srtp_recv, data, &len) == 0)
+		if (compy_srtcp_recv_unprotect(c->srtp_recv, data, &len) == 0) {
+			if (c->rtx_video)
+				rwd_rtx_handle_rtcp(c->rtx_video, c->video_ssrc, data, len,
+						    rss_timestamp_us(), rwd_rtx_send, c);
 			Compy_RtpReceiver_feed(recv, COMPY_CHANNEL_RTCP, data, len);
+		}
 	} else {
 		if (compy_srtp_recv_unprotect(c->srtp_recv, data, &len) == 0)
 			Compy_RtpReceiver_feed(recv, COMPY_CHANNEL_RTP, data, len);

@@ -38,6 +38,7 @@ extern SUITE(sendq_suite);
 extern SUITE(rwd_sendq_suite);
 extern SUITE(rwd_pacer_suite);
 extern SUITE(rwd_rtcp_suite);
+extern SUITE(rwd_rtx_suite);
 extern SUITE(rad_clock_suite);
 extern SUITE(media_clock_suite);
 extern SUITE(idr_recovery_suite);
@@ -100,6 +101,7 @@ int main(int argc, char **argv)
 	RUN_SUITE(rwd_sendq_suite);
 	RUN_SUITE(rwd_pacer_suite);
 	RUN_SUITE(rwd_rtcp_suite);
+	RUN_SUITE(rwd_rtx_suite);
 	RUN_SUITE(rad_clock_suite);
 	RUN_SUITE(media_clock_suite);
 	RUN_SUITE(idr_recovery_suite);
