@@ -120,25 +120,25 @@ rpd_speaker_t *rpd_speaker_create(const char *ring_name, int bitrate)
 	if (!sp)
 		return NULL;
 
-	status = faac_params_init(&params);
+	status = faac_params_init(&params, (uint32_t)sizeof(params));
 	if (status != FAAC_OK) {
 		RSS_ERROR("talkback: faac_params_init: %s", faac_strerror(status));
 		goto fail;
 	}
 	params.sample_rate = RPD_SPEAKER_RATE;
-	params.num_channels = 1;
-	params.mpeg_version = FAAC_MPEG4;
+	params.channels = 1;
 	/* AAC-LC specifically: the vendor decoder's 1024-sample frame and the
 	 * descriptor's sample hint both assume it, and HE-AAC needs 32 kHz. */
-	params.object_type = FAAC_OBJ_LOW;
-	params.joint_mode = FAAC_JOINT_NONE;
-	params.use_tns = false;
+	params.object_type = FAAC_OBJ_LC;
+	params.stereo_mode = FAAC_STEREO_LR;
+	/* No TNS or PNS: only plain AAC-LC is proven on the vendor decoder. */
+	params.flags = 0;
 	params.bit_rate = (uint32_t)bitrate;
 	params.bandwidth = 0;
 	params.input_format = FAAC_INPUT_16BIT;
 	/* ADTS from the encoder itself -- see the file header for why, and so
 	 * there is no hand-rolled header to get wrong. */
-	params.output_format = FAAC_STREAM_ADTS;
+	params.stream_format = FAAC_STREAM_ADTS;
 
 	status = faac_encoder_open(&params, &sp->enc);
 	if (status != FAAC_OK) {
